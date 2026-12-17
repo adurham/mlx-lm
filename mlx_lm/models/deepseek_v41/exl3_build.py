@@ -29,6 +29,12 @@ from ..exl3.loader import Exl3Checkpoint, load_dense_linear, load_experts
 from .config import ModelArgs
 from .model import Block, Model
 
+#: How a layer's routed experts are built. ``None`` (the default) is the stock all-resident stack: ``load_experts`` reads every expert of the layer into one
+#: ``EXL3SwitchGLU``. A host process that serves the experts from NVMe through a small pool (exo's streaming lane) sets this to a callable
+#: ``(ck, layer_id, rank, world) -> module`` whose result has ``EXL3SwitchGLU``'s ``__call__(x, indices)``; the dense weights, the shared expert and the DSpark draft MoE
+#: (``build_mtp``) are built as before.
+EXPERTS_FACTORY = None
+
 _SKIP_PREFIXES = ("vision", "aligner.", "image_", "mtp.")
 
 
@@ -671,6 +677,13 @@ def _bias_vl_sidecar(ck: Exl3Checkpoint):
     return _BIAS_VL_CACHE[path]
 
 
+def _build_experts(ck: Exl3Checkpoint, layer_id: int, rank: int, world: int):
+    """The routed-expert module of one MoE layer: ``EXPERTS_FACTORY``'s when a host set one, else the stock stacked ``EXL3SwitchGLU``."""
+    if EXPERTS_FACTORY is not None:
+        return EXPERTS_FACTORY(ck, layer_id, rank, world)
+    return load_experts(ck, layer_id, rank=rank, world=world)
+
+
 def build_block(ck: Exl3Checkpoint, args: ModelArgs, layer_id: int, *,
                 native: Exl3Checkpoint | None = None, rank: int = 0,
                 world: int = 1, group=None) -> tuple[Block, dict]:
@@ -681,7 +694,7 @@ def build_block(ck: Exl3Checkpoint, args: ModelArgs, layer_id: int, *,
     blk = Block(layer_id, args)
 
     # routed experts (stacked, optionally sliced for TP)
-    blk.ffn.experts = Exl3Experts(load_experts(ck, layer_id, rank=rank, world=world))
+    blk.ffn.experts = Exl3Experts(_build_experts(ck, layer_id, rank, world))
     if world > 1:
         blk.ffn.group = group
 
