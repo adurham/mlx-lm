@@ -291,7 +291,7 @@ class Model(nn.Module):
         # never resolves or calls it.
         hook = getattr(self, "_fence_hook", None) if fence else None
         for layer in self.layers:
-            if layer.engram is not None:
+            if layer.engram is not None and not (_moe._ACTIVE_POLICY is not None and "engram" in _moe._ACTIVE_POLICY.ablate and n <= 16):   # abl=engram: PROFILING ONLY
                 h_in = h
                 h = layer.engram(h, hashes[:, :, layer.engram.layer_hash_index],
                                  engram_mask)

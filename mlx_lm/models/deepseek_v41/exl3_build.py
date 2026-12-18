@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import logging
 import os
+import time
 from typing import Iterable
 
 import numpy as np
@@ -446,6 +448,9 @@ class ShardedHead(nn.Module):
         return _coll.all_sum(mx.pad(y, pad), group=self._group)
 
 
+#: DSV41_ENGRAM_STATS=N: every N lookups per table log how long the model WAITED for the row read (``wait_ms``: >0 means the SSD / pool read was not finished when the layer
+#: needed it, and the GPU pipeline stalls for that long) and how old the prefetch was. 0 = off.
+_ENGRAM_STATS = int(os.environ.get("DSV41_ENGRAM_STATS", "0") or 0)
 _SHARD_SHARED = os.environ.get("DSV41_TP_SHARED", "1") == "1"
 _SHARD_ATTN = os.environ.get("DSV41_TP_ATTN", "1") == "1"
 _DRAFT_SHARD = os.environ.get("DSV41_DRAFT_SHARD", "1") == "1"
@@ -518,16 +523,37 @@ class LazyEngramTable(nn.Module):
         idx = np.asarray(indices, dtype=np.int64)
         uniq = np.unique(idx.reshape(-1))
         self._pending = (idx.tobytes(), uniq, _engram_pool().submit(self._read, uniq))
+        self._t_prefetch = time.perf_counter()
 
     def __call__(self, indices) -> mx.array:
         idx = np.asarray(indices, dtype=np.int64)
         flat = idx.reshape(-1)
         pend, self._pending = self._pending, None
+        if _ENGRAM_STATS:
+            t_call = time.perf_counter()
         if pend is not None and pend[0] == idx.tobytes():
-            uniq, (w_np, s_np) = pend[1], pend[2].result()
+            uniq = pend[1]
+            if _ENGRAM_STATS:
+                done = pend[2].done()
+            (w_np, s_np) = pend[2].result()
+            kind = "pend_done" if (_ENGRAM_STATS and done) else "pend_wait"
         else:
             uniq = np.unique(flat)
             w_np, s_np = self._read(uniq)
+            kind = "sync"
+        if _ENGRAM_STATS:
+            st = self.__dict__.setdefault("_stats", {"calls": 0, "pend_done": 0, "pend_wait": 0, "sync": 0, "wait_ms": 0.0, "age_ms": 0.0, "rows": 0})
+            st["calls"] += 1
+            st[kind] += 1
+            st["wait_ms"] += (time.perf_counter() - t_call) * 1e3
+            st["rows"] += len(uniq)
+            if kind != "sync":
+                st["age_ms"] += (t_call - getattr(self, "_t_prefetch", t_call)) * 1e3
+            if st["calls"] % _ENGRAM_STATS == 0:
+                n = st["calls"]
+                logging.getLogger(__name__).info(
+                    "[ENGRAM] %s calls=%d pend_done=%d pend_wait=%d sync=%d  wait_ms/call=%.2f  prefetch_age_ms/call=%.2f  rows/call=%.1f",
+                    self._w, n, st["pend_done"], st["pend_wait"], st["sync"], st["wait_ms"] / n, st["age_ms"] / max(n - st["sync"], 1), st["rows"] / n)
         w = mx.from_fp8(mx.array(w_np), mx.float32)
         sf = mx.power(mx.array(2.0), mx.array((s_np.astype(np.int32) - 127).astype(np.float32)))
         rows = (w.reshape(len(uniq), -1, 32) * sf[..., None]).reshape(len(uniq), self._dim)
