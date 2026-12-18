@@ -72,6 +72,7 @@ import os
 import mlx.core as mx
 
 from ._gates import _FENCE_MIN_ROWS
+from .layers import pos_memo
 
 NEG_INF = -1e30
 # Masked logit. -inf (not -1e30) makes exp(logit - m) exactly 0 for every masked
@@ -218,7 +219,7 @@ def _gather_kv(kv: mx.array, idx: mx.array) -> mx.array:
     b, n, d = kv.shape
     flat = kv.reshape(b * n, d)
     safe = mx.maximum(idx, 0).astype(mx.int32)
-    base = (mx.arange(b, dtype=mx.int32) * n).reshape(b, 1, 1)
+    base = pos_memo(("sab", b, n), lambda: (mx.arange(b, dtype=mx.int32) * n).reshape(b, 1, 1))
     return flat[(safe + base).reshape(-1)].reshape(*idx.shape, d)
 
 

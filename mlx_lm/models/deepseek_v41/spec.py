@@ -36,6 +36,7 @@ from typing import NamedTuple
 import mlx.core as mx
 
 from .cache import NEG_INF
+from .layers import ring_slots
 
 # --------------------------------------------------------------------------
 # OPTIONAL: TP=2 rank-consistency debug hash on the rollback path.
@@ -420,7 +421,7 @@ def _restore_ring(cache, ring, target: int, written_end: int) -> None:
         lo = max(int(target), first)                 # first rejected position
         if lo >= written_end:
             continue                                 # nothing rejected in range
-        slots = (lo + mx.arange(written_end - lo)) % lc.window
+        slots = ring_slots(lo, written_end - lo, lc.window)
         lc.win_kv[:, slots] = saved[:, lo - first: written_end - first]
 
 

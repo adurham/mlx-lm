@@ -40,7 +40,8 @@ from .compressor import Compressor
 from .config import ModelArgs
 from .fakequant import fake_quant_fp4_e4m3, fake_quant_fp8_ue8m0
 from .indexer import Indexer, query_band
-from .layers import RMSNorm, cos_sin_at, rope_freqs, rope_tail
+from .layers import (RMSNorm, cos_sin_at, cos_sin_groups, cos_sin_rows, pos_memo, rope_freqs, rope_tail,
+                     shared_rope_freqs)
 from .sparse_attention import sparse_attn
 from ...profiler import span
 
@@ -81,6 +82,22 @@ def window_idx_matrix(wp: int, n: int, window: int) -> mx.array:
     start = mx.maximum(end - window + 1, 0)
     idx = start[:, None] + mx.arange(w_eff)[None, :]
     return mx.where(idx > end[:, None], mx.array(-1, mx.int32), idx.astype(mx.int32))
+
+
+_POS_MEMO_ROWS = 16
+
+
+def _concat_idxs(shared, idxs: mx.array, cidx: mx.array) -> mx.array:
+    """``concatenate([window idxs, compressed top-k])``, built once per forward for the layers that share both operands (the non-index layers between two index layers)."""
+    if idxs.shape[1] > _POS_MEMO_ROWS:
+        return mx.concatenate([idxs, cidx], axis=-1)
+    memo = shared.__dict__.setdefault("idx_memo", [])
+    for a, b, r in memo:
+        if a is idxs and b is cidx:
+            return r
+    r = mx.concatenate([idxs, cidx], axis=-1)
+    memo.append((idxs, cidx, r))
+    return r
 
 
 class Attention(nn.Module):
@@ -128,7 +145,7 @@ class Attention(nn.Module):
         # One [32] fp32 YaRN frequency vector per layer (was a [2*end_pos, 32]
         # cos/sin table per layer -- ~21 GiB at 1M context). cos/sin are now
         # computed per call for exactly the positions the call needs.
-        self._freqvec = rope_freqs(*self._rope)
+        self._freqvec = shared_rope_freqs(*self._rope)        # one array per distinct parameter set: layers share it (and its memoized cos/sin)
 
         # test hooks (negative controls)
         self._break_rope_inverse = False
@@ -146,7 +163,7 @@ class Attention(nn.Module):
         _pol = _moe._ACTIVE_POLICY
         abl = _pol.ablate if (_pol is not None and _pol.ablate and n <= 16) else frozenset()   # PROFILING ONLY (RoutePolicy abl=...)
         # Query rows: exactly the n positions this forward's rows occupy.
-        c_q, s_q = self._cos_sin(mx.arange(start_pos, end_pos))
+        c_q, s_q = cos_sin_rows(self._freqvec, start_pos, end_pos)
 
         def _proj():
             # --- queries ---
@@ -174,8 +191,12 @@ class Attention(nn.Module):
             if "dup_kvwin" in abl and wp:                           # PROFILING ONLY
                 kv_all = kv_all + 0.0 * mx.concatenate([lc.window_chrono(start_pos).astype(kv.dtype), kv], axis=1)
             w_eff = min(self.window_size, wp + n)
-            idxs = mx.broadcast_to(window_idx_matrix(wp, n, self.window_size)[None],
-                                   (bsz, n, w_eff))
+            if n <= _POS_MEMO_ROWS:
+                idxs = pos_memo(("widxb", wp, n, self.window_size, bsz), lambda: mx.broadcast_to(
+                    window_idx_matrix(wp, n, self.window_size)[None], (bsz, n, w_eff)))
+            else:
+                idxs = mx.broadcast_to(window_idx_matrix(wp, n, self.window_size)[None],
+                                       (bsz, n, w_eff))
             # The window block is idxs' leading w_eff columns; the compressed
             # top-k (when present) is concatenated after it. That is exactly the
             # column layout sparse_attn's C1 gate needs declared (DSV41_SPARSE_
@@ -240,10 +261,9 @@ class Attention(nn.Module):
             if latents is not None:
                 g0 = start_pos // self.ratio
                 g = latents.shape[1]
-                pos = (g0 + mx.arange(g)) * self.ratio           # group j at position j*ratio
-                # The compressor's NON-contiguous latent positions, computed on
-                # demand (no table row lookup, no max(upto*2,4096) headroom).
-                l_cos, l_sin = self._cos_sin(pos)
+                # The compressor's NON-contiguous latent positions (group j at
+                # position j*ratio), computed on demand (no table row lookup).
+                l_cos, l_sin = cos_sin_groups(self._freqvec, g0, g, self.ratio)
                 latents = rope_tail(latents, rd, l_cos, l_sin)
                 latents = fake_quant_fp4_e4m3(latents, 16)
                 lc.comp_kv[:bsz, g0:g0 + g] = latents.astype(lc.dtype)
@@ -254,7 +274,7 @@ class Attention(nn.Module):
                 # the concat space via `offset`) instead of materializing
                 # `concat(kv_all, comp)` per layer per forward. comp row i is
                 # concat position offset+i, and |kv_all| == offset (split).
-                idxs = mx.concatenate([idxs, cidx], axis=-1)
+                idxs = _concat_idxs(shared, idxs, cidx)
                 kv2 = src.comp_kv[:bsz, :compress_len]
         sink = mx.zeros_like(self.attn_sink) if self._break_sink else self.attn_sink
         with span("attn.sdpa"):

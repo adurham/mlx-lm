@@ -83,7 +83,7 @@ import mlx.nn as nn
 
 from .config import ModelArgs
 from .fakequant import fake_quant_fp4_ue8m0
-from .layers import RMSNorm, cos_sin_at, rope_tail
+from .layers import RMSNorm, cos_sin_at, cos_sin_groups, cos_sin_rows, pos_memo, rope_tail
 from . import collective as _coll
 from . import indexer_hierarchical as _hier
 from . import indexer_fused as _fused
@@ -731,9 +731,8 @@ class Indexer(nn.Module):
         rd = self.rope_head_dim
         g0 = start_pos // self.ratio
         g = latents.shape[1]
-        pos = (g0 + mx.arange(g)) * self.ratio
         k = self.k_norm(self.wk(latents))
-        k = rope_tail(k, rd, *cos_sin_at(freqvec, pos))
+        k = rope_tail(k, rd, *cos_sin_groups(freqvec, g0, g, self.ratio))
         k = fake_quant_fp4_ue8m0(k, 32)
         cache.index_k[:k.shape[0], g0:g0 + g] = k
 
@@ -820,22 +819,25 @@ class Indexer(nn.Module):
         # positions to the band's absolute range. With ``band is None`` these two
         # branches collapse to the original expressions (arange(start, start+n)).
         if band is None:
-            qpos = mx.arange(start_pos, start_pos + n_full)
+            q0, q1 = start_pos, start_pos + n_full
         else:
             lo, hi = band
             q_full, w_full = q_full[:, lo:hi, :], w_full[:, lo:hi, :]
-            qpos = mx.arange(start_pos + lo, start_pos + hi)
-        n = qpos.shape[0]
+            q0, q1 = start_pos + lo, start_pos + hi
+        n = q1 - q0
 
         q = q_full.reshape(bsz, n, self.n_heads, self.head_dim)
         # Query rows: exactly this rank's n positions, computed on demand.
-        q = rope_tail(q, rd, *cos_sin_at(freqvec, qpos))
+        q = rope_tail(q, rd, *cos_sin_rows(freqvec, q0, q1))
         q = fake_quant_fp4_ue8m0(q, 32)
 
         w = w_full * (self.softmax_scale * self.n_heads ** -0.5)
 
         # visibility: group j is visible to query i once the query passed its last token
-        lens = ((qpos + 1) // ratio)[:, None]                          # [n, 1]
+        if n <= 16:
+            lens = pos_memo(("ilens", q0, q1, ratio), lambda: ((mx.arange(q0, q1) + 1) // ratio)[:, None])     # [n, 1]
+        else:
+            lens = ((mx.arange(q0, q1) + 1) // ratio)[:, None]                                                  # [n, 1]
 
         align = self.candidate_block_size if self.is_candidate_source else 1
         # D3 (audit p20-idxsplit-audit2, REPORT.md): key the tiled/untiled ROUTE on

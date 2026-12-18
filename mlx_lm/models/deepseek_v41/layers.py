@@ -86,6 +86,63 @@ def cos_sin_at(freqvec: mx.array, positions: mx.array) -> tuple[mx.array, mx.arr
     return mx.cos(ang), mx.sin(ang)
 
 
+# --- per-process memo of small POSITION-ONLY arrays (DSV41_POS_MEMO, default on) -----------------------------------------------------------------------------------------
+# Every layer of a decode / verify forward rebuilt the same index / cos-sin arrays from the same integers: cos/sin of the n rows, the window index matrix, the ring slots, the
+# latent positions, the indexer's visibility lengths -- some 25 tiny kernel launches per layer, ~1.7 us each in this pipeline (measured: 50 extra dependent no-op adds per layer
+# = +3.7 ms per round). They are pure functions of integers (and a frequency vector), so the first layer builds the array and the others reuse it: the values are bit-identical
+# by construction. Decode / verify sizes only (<= _POS_MEMO_ROWS rows): prefill chunks would fill the memo with big tables.
+_POS_MEMO_ON = os.environ.get("DSV41_POS_MEMO", "1") == "1"
+_POS_MEMO_ROWS = 16
+_POS_MEMO_MAX = 1024
+_POS_MEMO: dict = {}
+_FREQ_SHARED: dict = {}          # rope parameters -> one shared fp32 frequency vector
+_FREQ_KEYS: dict = {}            # id(shared vector) -> rope parameters (the shared vectors live for the process, so an id is never reused)
+
+
+def shared_rope_freqs(*params) -> mx.array:
+    """The YaRN frequency vector for ``params``, built once per distinct parameter set and shared by every layer that uses it."""
+    v = _FREQ_SHARED.get(params)
+    if v is None:
+        v = rope_freqs(*params)
+        _FREQ_SHARED[params] = v
+        _FREQ_KEYS[id(v)] = params
+    return v
+
+
+def pos_memo(key, fn):
+    """``fn()`` once per ``key`` (a tuple of ints / the rope parameters), then the same array."""
+    if not _POS_MEMO_ON:
+        return fn()
+    v = _POS_MEMO.get(key)
+    if v is None:
+        if len(_POS_MEMO) >= _POS_MEMO_MAX:
+            _POS_MEMO.clear()
+        v = fn()
+        _POS_MEMO[key] = v
+    return v
+
+
+def cos_sin_rows(freqvec: mx.array, start: int, end: int) -> tuple[mx.array, mx.array]:
+    """``cos_sin_at(freqvec, arange(start, end))``, memoized per shared frequency vector for decode / verify row counts."""
+    k = _FREQ_KEYS.get(id(freqvec))
+    if k is None or end - start > _POS_MEMO_ROWS:
+        return cos_sin_at(freqvec, mx.arange(start, end))
+    return pos_memo(("cs", k, start, end), lambda: cos_sin_at(freqvec, mx.arange(start, end)))
+
+
+def cos_sin_groups(freqvec: mx.array, g0: int, g: int, ratio: int) -> tuple[mx.array, mx.array]:
+    """``cos_sin_at(freqvec, (g0 + arange(g)) * ratio)`` -- the compressor's latent positions -- memoized like :func:`cos_sin_rows`."""
+    k = _FREQ_KEYS.get(id(freqvec))
+    if k is None or g > _POS_MEMO_ROWS:
+        return cos_sin_at(freqvec, (g0 + mx.arange(g)) * ratio)
+    return pos_memo(("csg", k, g0, g, ratio), lambda: cos_sin_at(freqvec, (g0 + mx.arange(g)) * ratio))
+
+
+def ring_slots(start: int, count: int, window: int) -> mx.array:
+    """``(start + arange(count)) % window`` -- ring-buffer slots -- memoized (<= ``window`` ints, shared by every layer)."""
+    return pos_memo(("ws", start, count, window), lambda: (start + mx.arange(count)) % window)
+
+
 def precompute_freqs_cis(dim: int, seqlen: int, original_seq_len: int, base: float,
                          factor: float, beta_fast: int, beta_slow: int):
     """YaRN-scaled rotary frequencies as a (cos, sin) pair of shape [seqlen, dim//2].

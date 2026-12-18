@@ -41,6 +41,7 @@ import numpy as np
 import mlx.core as mx
 
 from .compressor import CompressorState
+from .layers import ring_slots
 from .config import ModelArgs
 
 NEG_INF = float("-inf")
@@ -141,7 +142,7 @@ class LayerCache:
         if wp == 0:
             return self.win_kv[:, :0]
         first = pos - wp
-        slots = (first + mx.arange(wp)) % w
+        slots = ring_slots(first, wp, w)
         return self.win_kv[:, slots]
 
     def window_write_slots(self, pos: int, n: int) -> mx.array:
@@ -153,7 +154,7 @@ class LayerCache:
         speculative rollback has to be able to undo -- see ``spec.snap``.
         """
         keep = min(int(n), self.window)
-        return (pos + int(n) - keep + mx.arange(keep)) % self.window
+        return ring_slots(pos + int(n) - keep, keep, self.window)
 
     def write_window(self, pos: int, kv: mx.array):
         """Write chunk KV at positions [pos, pos+n) into the ring."""
