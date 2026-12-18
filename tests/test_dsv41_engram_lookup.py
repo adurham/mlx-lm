@@ -86,8 +86,8 @@ class EngramLookup(unittest.TestCase):
                 np.testing.assert_array_equal(np.array(self.tbl(ids)), self._expect(ids))
         self.assertEqual(seen_intervals, {5000, 200})
         out = err.getvalue()
-        self.assertIn("[ENGRAM] layers.1.engram.embed.weight arm=5000us/64", out)
-        self.assertIn("arm=200us/64", out)
+        self.assertIn("[ENGRAM] layers.1.engram.embed.weight arm=5000us/16", out)
+        self.assertIn("arm=200us/16", out)
         self.assertIn("hit=", out)
         # blocks of 8 forwards: 32 decode forwards = 2 blocks per arm
         self.assertEqual(self.tbl._stats[0]["calls"], 16)

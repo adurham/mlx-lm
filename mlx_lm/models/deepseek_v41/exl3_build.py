@@ -176,6 +176,8 @@ _ENGRAM_POOL = None
 # same preads, same bytes. Root cause is the per-row granularity, not the I/O.
 _ENGRAM_READ = os.environ.get("DSV41_ENGRAM_READ", "coarse")
 _ENGRAM_SLICES = int(os.environ.get("DSV41_ENGRAM_SLICES", "64"))
+#: decode / verify lookups read ~100 unique rows: 16 slices (32 pool tasks) measured fastest standalone (1.45 ms vs 1.85 ms at 64) and in situ (2.87 vs 3.14 ms); prefill keeps 64.
+_ENGRAM_SLICES_SMALL = int(os.environ.get("DSV41_ENGRAM_SLICES_SMALL", "16"))
 
 
 def _engram_pool():
@@ -474,8 +476,8 @@ def _ab_tick(leader_name: str) -> None:
         us, sl = _ENGRAM_AB[arm]
         sys.setswitchinterval(us * 1e-6)
         if sl:
-            global _ENGRAM_SLICES
-            _ENGRAM_SLICES = sl
+            global _ENGRAM_SLICES_SMALL
+            _ENGRAM_SLICES_SMALL = sl
     _AB["arm"] = arm
 _SHARD_SHARED = os.environ.get("DSV41_TP_SHARED", "1") == "1"
 _SHARD_ATTN = os.environ.get("DSV41_TP_ATTN", "1") == "1"
@@ -524,7 +526,7 @@ class LazyEngramTable(nn.Module):
         wb = bytearray(n * ww)
         sb = bytearray(n * ws)
         if n:
-            k = max(1, min(_ENGRAM_SLICES, n))
+            k = max(1, min(_ENGRAM_SLICES_SMALL if n <= 512 else _ENGRAM_SLICES, n))
             step = -(-n // k)
 
             def slurp(lo: int, hi: int, fd: int, base: int, width: int, mv) -> None:
@@ -597,7 +599,7 @@ class LazyEngramTable(nn.Module):
                     n = s["calls"]
                     k = max(n - s["sync"], 1)
                     print("[ENGRAM] %s arm=%s calls=%d done=%d wait=%d sync=%d  wait_ms=%.2f age_ms=%.2f read_ms=%.2f rows=%.1f hit=%.1f%%" % (
-                        self._w, ("%dus/%d" % (_ENGRAM_AB[a][0], _ENGRAM_AB[a][1] or _ENGRAM_SLICES)) if a >= 0 and _ENGRAM_AB else "-", n, s["pend_done"], s["pend_wait"], s["sync"],
+                        self._w, ("%dus/%d" % (_ENGRAM_AB[a][0], _ENGRAM_AB[a][1] or _ENGRAM_SLICES_SMALL)) if a >= 0 and _ENGRAM_AB else "-", n, s["pend_done"], s["pend_wait"], s["sync"],
                         s["wait_ms"] / n, s["age_ms"] / k, s["read_ms"] / k, s["rows"] / n, 100.0 * s["hit"] / max(s["rows"], 1)),
                         file=sys.stderr, flush=True)
         w = mx.from_fp8(mx.array(w_np), mx.float32)
