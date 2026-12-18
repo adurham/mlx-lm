@@ -51,6 +51,9 @@ _ENGRAM_CHAIN = os.environ.get("DSV41_ENGRAM_CHAIN", "1") == "1"
 _DOT_LAYER_AT = int(os.environ.get("EXO_DSV41_DOT_LAYER_AT", "0") or 0)
 _DOT_LAYERS = {int(x) for x in os.environ.get("EXO_DSV41_DOT_LAYERS", "0,1,2,3,5,20,24,42").split(",") if x.strip()}
 _DOT_FWD = [0]
+#: DSV41_DUMMY_LAUNCH=K (PROFILING ONLY, default 0): after every layer of a decode / verify forward run K dependent no-op adds (``h + 0``) -- K extra tiny kernel launches per layer, so
+#: (round_ms(K) - round_ms(0)) / (K * n_layers) is the marginal cost of one small dependent launch in this pipeline.
+_DUMMY_LAUNCH = int(os.environ.get("DSV41_DUMMY_LAUNCH", "0") or 0)
 #: DSV41_ENGRAM_DEFER=0 restores the old order (host read of the verify ids, hashing and prefetch BEFORE layer 0 is built).
 _ENGRAM_DEFER = os.environ.get("DSV41_ENGRAM_DEFER", "1") == "1"
 
@@ -362,6 +365,9 @@ class Model(nn.Module):
                 h, pre_mix = layer(h, pre_mix, start_pos, cache, shared_use)
             else:
                 h, pre_mix = layer(h, pre_mix, start_pos, cache, shared)
+            if _DUMMY_LAUNCH and n <= 16:
+                for _ in range(_DUMMY_LAUNCH):
+                    h = h + 0
             if dot_now and layer.layer_id in _DOT_LAYERS:
                 try:
                     mx.export_to_dot("/tmp/dsv41_layer%d_pid%d.dot" % (layer.layer_id, os.getpid()), h, pre_mix)
