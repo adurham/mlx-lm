@@ -35,6 +35,7 @@ from typing import NamedTuple
 
 import mlx.core as mx
 
+from . import donation_probe as _donation
 from .cache import NEG_INF
 from .layers import ring_slots
 
@@ -405,6 +406,8 @@ def _restore_latent_rows(lc, lat, first_restored: int) -> None:
         if lo >= hi:
             continue
         getattr(lc, name)[:, lo:hi] = saved[:, lo - g0: hi - g0]
+        if _donation.ENABLED:
+            _donation.check("restore." + name, getattr(lc, name), hi - lo, -1, g0)
 
 
 def _restore_ring(cache, ring, target: int, written_end: int) -> None:

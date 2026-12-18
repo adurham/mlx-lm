@@ -744,6 +744,8 @@ class Indexer(nn.Module):
         k = self.k_norm(self.wk(latents))
         k = rope_tail(k, rd, *cos_sin_groups(freqvec, g0, g, self.ratio))
         k = fake_quant_fp4_ue8m0(k, 32)
+        if _donation.ENABLED:
+            _donation.check("index_k.pre", cache.index_k, g, -1, start_pos)      # what is still pending on the pool BEFORE this write (e.g. last round's rollback update)
         cache.index_k[:k.shape[0], g0:g0 + g] = k
         if _donation.ENABLED:
             _donation.check("index_k", cache.index_k, g, -1, start_pos)

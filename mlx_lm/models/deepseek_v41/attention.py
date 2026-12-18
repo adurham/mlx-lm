@@ -268,6 +268,8 @@ class Attention(nn.Module):
                 l_cos, l_sin = cos_sin_groups(self._freqvec, g0, g, self.ratio)
                 latents = rope_tail(latents, rd, l_cos, l_sin)
                 latents = fake_quant_fp4_e4m3(latents, 16)
+                if _donation.ENABLED:
+                    _donation.check("comp_kv.pre", lc.comp_kv, n, getattr(self, "layer_id", -1), start_pos)
                 lc.comp_kv[:bsz, g0:g0 + g] = latents.astype(lc.dtype)
                 if _donation.ENABLED:
                     _donation.check("comp_kv", lc.comp_kv, n, getattr(self, "layer_id", -1), start_pos)
