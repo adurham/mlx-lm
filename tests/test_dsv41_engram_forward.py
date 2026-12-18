@@ -59,9 +59,9 @@ class _Table(B.LazyEngramTable):
     """The production table, recording when each prefetch / use happens."""
     log: list = []
 
-    def prefetch(self, indices):
+    def prefetch(self, indices, urgent=False):
         _Table.log.append(("prefetch", self._w))
-        super().prefetch(indices)
+        super().prefetch(indices, urgent=urgent)
 
     def __call__(self, indices):
         _Table.log.append(("use", self._w))

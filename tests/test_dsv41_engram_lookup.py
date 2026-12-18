@@ -106,11 +106,72 @@ class EngramLookup(unittest.TestCase):
         np.testing.assert_array_equal(np.array(self.tbl(ids)), self._expect(ids))
 
 
+class AdviseRead(EngramLookup):
+    """The urgent (first-table, decode-sized) read: advise every row, then plain preadv in the calling thread."""
+
+    def setUp(self):
+        super().setUp()
+        self._adv = (B._ENGRAM_ADVISE, B._ADVISE)
+
+    def tearDown(self):
+        B._ENGRAM_ADVISE, B._ADVISE = self._adv
+        super().tearDown()
+
+    def test_urgent_prefetch_reads_in_the_caller_and_matches_the_reference(self):
+        ids = np.array([[[5, 17, 5, 299], [0, 1, 2, 5]]], dtype=np.int64)
+        self.tbl.prefetch(ids, urgent=True)
+        self.assertIsNone(self.tbl._pending[2])                    # no pool future: read in __call__
+        np.testing.assert_array_equal(np.array(self.tbl(ids)), self._expect(ids))
+
+    def test_the_advice_is_issued_for_every_row_of_both_tensors(self):
+        calls = []
+        B._ADVISE = lambda fd, off, ln: calls.append((off, ln))
+        ids = np.array([[[3, 4, 3, 4]]], dtype=np.int64)           # unique rows: 3, 4
+        self.tbl.prefetch(ids, urgent=True)
+        self.assertEqual(sorted(calls), sorted([(3 * WW, WW), (4 * WW, WW), (ROWS * WW + 3 * WS, WS), (ROWS * WW + 4 * WS, WS)]))
+        np.testing.assert_array_equal(np.array(self.tbl(ids)), self._expect(ids))
+
+    def test_falls_back_to_the_pool_when_advice_is_unavailable_fails_or_is_off(self):
+        ids = np.array([[[7, 8, 9, 7]]], dtype=np.int64)
+        for name in ("none", "oserror", "off"):
+            if name == "none":
+                B._ADVISE = None
+            elif name == "oserror":
+                def bad(fd, off, ln):
+                    raise OSError("EINVAL")
+                B._ADVISE = bad
+            else:
+                B._ENGRAM_ADVISE = False
+            self.tbl.prefetch(ids, urgent=True)
+            self.assertIsNotNone(self.tbl._pending[2], name)       # a pool future
+            np.testing.assert_array_equal(np.array(self.tbl(ids)), self._expect(ids))
+
+    def test_non_urgent_and_prefill_sized_use_the_pool(self):
+        ids = np.array([[[1, 2, 3, 4]]], dtype=np.int64)
+        self.tbl.prefetch(ids)                                      # not urgent
+        self.assertIsNotNone(self.tbl._pending[2])
+        self.tbl(ids)
+        big = np.random.default_rng(2).integers(0, ROWS, size=(1, 40, 4)).astype(np.int64)
+        self.tbl.prefetch(big, urgent=True)                         # more than 16 rows
+        self.assertIsNotNone(self.tbl._pending[2])
+        self.tbl(big)
+
+    def test_stats_count_the_advised_calls(self):
+        B._ENGRAM_STATS = 2
+        ids = np.array([[[1, 2, 3, 4]]], dtype=np.int64)
+        with redirect_stderr(io.StringIO()) as err:
+            for _ in range(4):
+                self.tbl.prefetch(ids, urgent=True)
+                self.tbl(ids)
+        self.assertEqual(self.tbl._stats[-1]["adv"], 4)
+        self.assertIn("adv=", err.getvalue())
+
+
 class _Rec:
     def __init__(self, name, log):
         self.name, self.log = name, log
 
-    def prefetch(self, hh):
+    def prefetch(self, hh, urgent=False):
         self.log.append(("prefetch", self.name))
 
 

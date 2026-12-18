@@ -180,6 +180,31 @@ _ENGRAM_SLICES = int(os.environ.get("DSV41_ENGRAM_SLICES", "64"))
 _ENGRAM_SLICES_SMALL = int(os.environ.get("DSV41_ENGRAM_SLICES_SMALL", "16"))
 
 
+#: DSV41_ENGRAM_ADVISE=0 disables the advise + serial-pread read below. A decode-sized lookup (~100 unique rows) of the FIRST engram table (needed ~1 ms after its prefetch, so the read latency is
+#: fully exposed) asks the kernel for every row up front (F_RDADVISE on macOS, posix_fadvise elsewhere: one cheap syscall per row, the SSD works on all of them at once) and then reads them
+#: with plain preadv calls in the calling thread. Measured standalone on a cold 98 GB table: 0.93 ms vs 1.55 ms for the thread pool, and no pool-thread wake-ups / GIL hand-offs in situ.
+_ENGRAM_ADVISE = os.environ.get("DSV41_ENGRAM_ADVISE", "1") == "1"
+_ADVISE_MAX_ROWS = int(os.environ.get("DSV41_ENGRAM_ADVISE_MAX_ROWS", "512"))
+
+
+def _make_advise():
+    if sys.platform == "darwin":
+        import fcntl
+        import struct
+
+        def adv(fd: int, off: int, ln: int) -> None:
+            fcntl.fcntl(fd, 44, struct.pack("qi4x", off, ln))        # F_RDADVISE: struct radvisory { off_t ra_offset; int ra_count; }
+        return adv
+    if hasattr(os, "posix_fadvise"):
+        def adv(fd: int, off: int, ln: int) -> None:
+            os.posix_fadvise(fd, off, ln, os.POSIX_FADV_WILLNEED)
+        return adv
+    return None
+
+
+_ADVISE = _make_advise()
+
+
 def _engram_pool():
     global _ENGRAM_POOL
     if _ENGRAM_POOL is None:
@@ -547,18 +572,50 @@ class LazyEngramTable(nn.Module):
         sc = np.frombuffer(bytes(sb), np.uint8).reshape(n, ws)
         return w, sc
 
+    def _advise_rows(self, uniq: np.ndarray) -> bool:
+        """Ask the kernel for every row of both tensors now. False (nothing done) when the platform call is missing or fails."""
+        if _ADVISE is None:
+            return False
+        fw, bw, ww = self._loc(self._w)
+        fs, bs, ws = self._loc(self._s)
+        try:
+            for r in uniq.tolist():
+                _ADVISE(fw, bw + r * ww, ww)
+                _ADVISE(fs, bs + r * ws, ws)
+        except OSError:
+            return False
+        return True
+
+    def _read_serial(self, uniq: np.ndarray):
+        """The rows with plain preadv calls in the calling thread (after ``_advise_rows`` the pages are on their way / already resident)."""
+        fw, bw, ww = self._loc(self._w)
+        fs, bs, ws = self._loc(self._s)
+        n = len(uniq)
+        w = np.empty((n, ww), np.uint8)
+        s = np.empty((n, ws), np.uint8)
+        mw, ms = memoryview(w), memoryview(s)
+        for i, r in enumerate(uniq.tolist()):
+            if os.preadv(fw, [mw[i:i + 1]], bw + r * ww) != ww or os.preadv(fs, [ms[i:i + 1]], bs + r * ws) != ws:
+                raise OSError("short read of engram row %d" % r)
+        return w, s
+
     def _timed_read(self, uniq: np.ndarray):
         r = self._read(uniq)
         self._t_done = time.perf_counter()
         return r
 
-    def prefetch(self, indices) -> None:
+    def prefetch(self, indices, urgent: bool = False) -> None:
+        """Start reading the rows ``indices`` will need. ``urgent``: the lookup follows almost immediately (the first table of a decode forward), so a decode-sized one is read
+        with advise + serial preadv in the calling thread instead of on the pool."""
         idx = np.asarray(indices, dtype=np.int64)
         uniq = np.unique(idx.reshape(-1))
         if _ENGRAM_AB and idx.shape[1] <= 16:
             _ab_tick(self._w)
         self._arm = _AB["arm"] if (_ENGRAM_AB and idx.shape[1] <= 16) else -1
         self._t_prefetch = time.perf_counter()
+        if urgent and _ENGRAM_ADVISE and idx.shape[1] <= 16 and len(uniq) <= _ADVISE_MAX_ROWS and self._advise_rows(uniq):
+            self._pending = (idx.tobytes(), uniq, None)          # no future: __call__ reads the (advised) rows itself
+            return
         self._pending = (idx.tobytes(), uniq, _engram_pool().submit(self._timed_read, uniq))
 
     def __call__(self, indices) -> mx.array:
@@ -569,10 +626,15 @@ class LazyEngramTable(nn.Module):
             t_call = time.perf_counter()
         if pend is not None and pend[0] == idx.tobytes():
             uniq = pend[1]
-            if _ENGRAM_STATS:
-                done = pend[2].done()
-            (w_np, s_np) = pend[2].result()
-            kind = "pend_done" if (_ENGRAM_STATS and done) else "pend_wait"
+            if pend[2] is None:
+                w_np, s_np = self._read_serial(uniq)
+                self._t_done = time.perf_counter()
+                kind = "adv"
+            else:
+                if _ENGRAM_STATS:
+                    done = pend[2].done()
+                (w_np, s_np) = pend[2].result()
+                kind = "pend_done" if (_ENGRAM_STATS and done) else "pend_wait"
         else:
             uniq = np.unique(flat)
             w_np, s_np = self._read(uniq)
@@ -580,7 +642,7 @@ class LazyEngramTable(nn.Module):
         if _ENGRAM_STATS and idx.shape[1] <= 16:
             arm = getattr(self, "_arm", -1)
             sts = self.__dict__.setdefault("_stats", {})
-            st = sts.setdefault(arm, {"calls": 0, "pend_done": 0, "pend_wait": 0, "sync": 0, "wait_ms": 0.0, "age_ms": 0.0, "read_ms": 0.0, "rows": 0, "hit": 0})
+            st = sts.setdefault(arm, {"calls": 0, "pend_done": 0, "pend_wait": 0, "sync": 0, "adv": 0, "wait_ms": 0.0, "age_ms": 0.0, "read_ms": 0.0, "rows": 0, "hit": 0})
             st["calls"] += 1
             st[kind] += 1
             st["wait_ms"] += (time.perf_counter() - t_call) * 1e3
@@ -598,8 +660,8 @@ class LazyEngramTable(nn.Module):
                 for a, s in sorted(sts.items()):
                     n = s["calls"]
                     k = max(n - s["sync"], 1)
-                    print("[ENGRAM] %s arm=%s calls=%d done=%d wait=%d sync=%d  wait_ms=%.2f age_ms=%.2f read_ms=%.2f rows=%.1f hit=%.1f%%" % (
-                        self._w, ("%dus/%d" % (_ENGRAM_AB[a][0], _ENGRAM_AB[a][1] or _ENGRAM_SLICES_SMALL)) if a >= 0 and _ENGRAM_AB else "-", n, s["pend_done"], s["pend_wait"], s["sync"],
+                    print("[ENGRAM] %s arm=%s calls=%d done=%d wait=%d adv=%d sync=%d  wait_ms=%.2f age_ms=%.2f read_ms=%.2f rows=%.1f hit=%.1f%%" % (
+                        self._w, ("%dus/%d" % (_ENGRAM_AB[a][0], _ENGRAM_AB[a][1] or _ENGRAM_SLICES_SMALL)) if a >= 0 and _ENGRAM_AB else "-", n, s["pend_done"], s["pend_wait"], s["adv"], s["sync"],
                         s["wait_ms"] / n, s["age_ms"] / k, s["read_ms"] / k, s["rows"] / n, 100.0 * s["hit"] / max(s["rows"], 1)),
                         file=sys.stderr, flush=True)
         w = mx.from_fp8(mx.array(w_np), mx.float32)

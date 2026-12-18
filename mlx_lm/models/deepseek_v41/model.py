@@ -260,7 +260,7 @@ class Model(nn.Module):
         if getattr(self, "_host_engram", False):
             issue_now, chain_next = engram_prefetch_plan(self.layers, hashes, n, _ENGRAM_CHAIN)
             for emb, hh in issue_now:
-                emb.prefetch(hh)
+                emb.prefetch(hh, urgent=True)
         else:
             hashes = mx.array(hashes)                # [b, n, n_engram_layers, cols]
         return hashes, chain_next
