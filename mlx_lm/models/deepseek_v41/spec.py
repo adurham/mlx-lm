@@ -388,6 +388,12 @@ def rollback(cache, sn, target: int, st) -> None:
         _log_rollback_hash(cache, sn, target, written_end)
 
 
+#: DSV41_ROLLBACK_LATENTS=skip (default: write): do not write the rejected groups' rows back (zeros in ZERO_LATENTS mode) into comp_kv / index_k at rollback. Those rows are above
+#: ``compress_len`` -- never read before the group that owns them closes and rewrites them -- so skipping is unobservable; it removes one lazy ``slice_update`` per pool per round
+#: that chains into the next round's publish write (a pool-sized copy when the buffer cannot be donated).
+_ROLLBACK_SKIP_LATENTS = os.environ.get("DSV41_ROLLBACK_LATENTS", "write").strip().lower() == "skip"
+
+
 def _restore_latent_rows(lc, lat, first_restored: int) -> None:
     """Put back the compressed / index rows the verify wrote ABOVE the rollback
     point (groups ``[target // ratio, end_pos // ratio)``).
@@ -399,6 +405,8 @@ def _restore_latent_rows(lc, lat, first_restored: int) -> None:
     path may leave rejected content anywhere, so they go back to what the rollback
     point's cache had: never written.
     """
+    if _ROLLBACK_SKIP_LATENTS:
+        return
     g0, rows = lat
     lo = max(int(first_restored), g0)
     for name, saved in rows:
