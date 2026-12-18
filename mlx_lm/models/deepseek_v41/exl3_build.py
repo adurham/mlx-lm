@@ -453,7 +453,7 @@ class ShardedHead(nn.Module):
 _ENGRAM_STATS = int(os.environ.get("DSV41_ENGRAM_STATS", "0") or 0)
 #: DSV41_ENGRAM_AB=5000,200,50 (profiling): python thread switch interval arms in microseconds, rotated every 8 decode forwards (ABAB blocks inside one run), stats kept
 #: per arm. The engram reads run on pool threads that need the GIL after every pread while the main thread is busy building the graph; a long switch interval makes them wait.
-_ENGRAM_AB = [int(x) for x in os.environ.get("DSV41_ENGRAM_AB", "").split(",") if x.strip()]
+_ENGRAM_AB = [tuple(int(v) for v in x.split(":")) if ":" in x else (int(x), 0) for x in os.environ.get("DSV41_ENGRAM_AB", "").split(",") if x.strip()]
 #: DSV41_SWITCH_US=N: set the interpreter switch interval to N microseconds for the whole process (default Python: 5000).
 _SWITCH_US = int(os.environ.get("DSV41_SWITCH_US", "0") or 0)
 if _SWITCH_US > 0:
@@ -471,7 +471,11 @@ def _ab_tick(leader_name: str) -> None:
     _AB["n"] = n + 1
     arm = (n // 8) % len(_ENGRAM_AB)
     if n == 0 or arm != _AB["arm"]:
-        sys.setswitchinterval(_ENGRAM_AB[arm] * 1e-6)
+        us, sl = _ENGRAM_AB[arm]
+        sys.setswitchinterval(us * 1e-6)
+        if sl:
+            global _ENGRAM_SLICES
+            _ENGRAM_SLICES = sl
     _AB["arm"] = arm
 _SHARD_SHARED = os.environ.get("DSV41_TP_SHARED", "1") == "1"
 _SHARD_ATTN = os.environ.get("DSV41_TP_ATTN", "1") == "1"
@@ -593,7 +597,7 @@ class LazyEngramTable(nn.Module):
                     n = s["calls"]
                     k = max(n - s["sync"], 1)
                     print("[ENGRAM] %s arm=%s calls=%d done=%d wait=%d sync=%d  wait_ms=%.2f age_ms=%.2f read_ms=%.2f rows=%.1f hit=%.1f%%" % (
-                        self._w, ("%dus" % _ENGRAM_AB[a]) if a >= 0 and _ENGRAM_AB else "-", n, s["pend_done"], s["pend_wait"], s["sync"],
+                        self._w, ("%dus/%d" % (_ENGRAM_AB[a][0], _ENGRAM_AB[a][1] or _ENGRAM_SLICES)) if a >= 0 and _ENGRAM_AB else "-", n, s["pend_done"], s["pend_wait"], s["sync"],
                         s["wait_ms"] / n, s["age_ms"] / k, s["read_ms"] / k, s["rows"] / n, 100.0 * s["hit"] / max(s["rows"], 1)),
                         file=sys.stderr, flush=True)
         w = mx.from_fp8(mx.array(w_np), mx.float32)

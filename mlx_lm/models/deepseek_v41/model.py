@@ -44,6 +44,24 @@ from collections.abc import Callable
 _HC_FUSED = os.environ.get("DSV41_HC_FUSED", "1") == "1"
 # Queue each block's GPU work as soon as it is built (same results, earlier start).
 _ASYNC_EVAL = os.environ.get("DSV41_ASYNC_EVAL", "1") == "1"
+#: DSV41_ENGRAM_CHAIN=0 restores the old shape (every engram table prefetched at the top of a decode forward).
+_ENGRAM_CHAIN = os.environ.get("DSV41_ENGRAM_CHAIN", "1") == "1"
+
+
+def engram_prefetch_plan(layers, hashes, n: int, chain_enabled: bool):
+    """Which engram row reads to issue at the top of a forward, and which to issue later.
+
+    Returns ``(issue_now, chain_next)``: ``issue_now`` is a list of ``(table, hashes_for_that_table)``; ``chain_next`` maps ``id(table)`` to the ``(table, hashes)`` to prefetch right after
+    ``table`` has been consumed. Decode / verify forwards (n <= 16 rows) with more than one table issue ONLY the first read now: issued together, the later tables' reads (needed 30+ ms
+    later) queue on the same worker pool as the first (needed ~2 ms later) and slow it about 2x. Prefill chunks keep the all-at-once shape (the reads there are large and the layers slow)."""
+    chain = []
+    for layer in layers:
+        emb = getattr(layer.engram, "embed", None) if layer.engram is not None else None
+        if hasattr(emb, "prefetch"):
+            chain.append((emb, hashes[:, :, layer.engram.layer_hash_index]))
+    if chain_enabled and n <= 16 and len(chain) > 1:
+        return chain[:1], {id(chain[i][0]): chain[i + 1] for i in range(len(chain) - 1)}
+    return chain, {}
 
 # Module logger for the once-only fence-hook failure report.
 logger = logging.getLogger(__name__)
@@ -252,15 +270,15 @@ class Model(nn.Module):
         img = image_rows(getattr(self, "vl_mask", None), start_pos, b, n)
 
         hashes = None
+        chain_next = {}
         if self.engram_hasher is not None:
             ids_np = np.array(input_ids, dtype=np.int64)
             hashes = self.engram_hasher(ids_np, start_pos, cache.engram_ids,
                                         None if img is None else ~img)
             if getattr(self, "_host_engram", False):
-                for layer in self.layers:
-                    emb = getattr(layer.engram, "embed", None) if layer.engram is not None else None
-                    if hasattr(emb, "prefetch"):
-                        emb.prefetch(hashes[:, :, layer.engram.layer_hash_index])
+                issue_now, chain_next = engram_prefetch_plan(self.layers, hashes, n, _ENGRAM_CHAIN)
+                for emb, hh in issue_now:
+                    emb.prefetch(hh)
             else:
                 hashes = mx.array(hashes)            # [b, n, n_engram_layers, cols]
         elif self.args.engram_layer_ids:
@@ -295,6 +313,10 @@ class Model(nn.Module):
                 h_in = h
                 h = layer.engram(h, hashes[:, :, layer.engram.layer_hash_index],
                                  engram_mask)
+                if chain_next:
+                    nxt = chain_next.get(id(getattr(layer.engram, "embed", None)))
+                    if nxt is not None:
+                        nxt[0].prefetch(nxt[1])
                 if _moe._ACTIVE_POLICY is not None and "dup_engram" in _moe._ACTIVE_POLICY.ablate and n <= 16:      # PROFILING ONLY
                     h = h + 0.0 * layer.engram(h_in, hashes[:, :, layer.engram.layer_hash_index], engram_mask)
             # the draft head reads the INPUT of its target layers (reference
