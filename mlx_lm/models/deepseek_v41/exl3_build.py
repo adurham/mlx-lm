@@ -205,6 +205,15 @@ def _make_advise():
 _ADVISE = _make_advise()
 
 
+#: Plain tensors loaded as fp32 (everything else keeps the checkpoint dtype).
+#: DSV41_ENGRAM_WKV_F32 (default ON) adds ``engram.wkv.weight``: the checkpoint stores it as F16 [25600, 6144] (300 MiB per engram layer) while the activations are bf16, so every call
+#: of ``x @ W.T`` made MLX promote the matmul to fp32 by casting the WHOLE weight into a fresh 600 MiB temporary (measured 4.0 ms per call at 4 rows, twice per round, plus the
+#: 600 MiB buffer the first decode round creates afresh). Loading the weight as fp32 gives the identical product (the same fp32 matmul on the same values; bit-equality tested) at
+#: 1.95 ms per call with no temporary, for +300 MiB resident per engram layer.
+_ENGRAM_WKV_F32 = os.environ.get("DSV41_ENGRAM_WKV_F32", "1") == "1"
+_FP32_PLAIN = ("norm.weight", "attn_sink", "hc_", "gate.bias", "q_weight", "k_weight") + (("engram.wkv.weight",) if _ENGRAM_WKV_F32 else ())
+
+
 def _engram_pool():
     global _ENGRAM_POOL
     if _ENGRAM_POOL is None:
@@ -932,7 +941,7 @@ def build_block(ck: Exl3Checkpoint, args: ModelArgs, layer_id: int, *,
     if missing or unexpected:
         raise ValueError(f"layer {layer_id}: missing={sorted(missing)[:20]} "
                          f"unexpected={sorted(unexpected)[:20]}")
-    fp32 = ("norm.weight", "attn_sink", "hc_", "gate.bias", "q_weight", "k_weight")
+    fp32 = _FP32_PLAIN
     items = []
     for tail, name in have.items():
         if tail in raw_sliced:
