@@ -175,19 +175,31 @@ class Block(nn.Module):
         if dup_hc:
             h = h + 0.0 * mixes_and_collapse(x, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, pre_mix,
                                              self.hc_iters, self.norm_eps, self.hc_eps)[0]
+        _bis = _donation.LAYERS and x.shape[1] <= 16          # DIAGNOSTIC (DSV41_DONATION_PROBE=layers): forced eval between blocks, prints blocks that needed a big transient
+        lid = getattr(self, "layer_id", -1)
+        if _bis:
+            _donation.seg("n=%d L%d b1 mixes_collapse(attn)" % (x.shape[1], lid), h, attn_pre, attn_post, attn_comb)
         with span("attn"):
             h = self.attn(self.attn_norm(h), start_pos, cache, shared)
+        if _bis:
+            _donation.seg("n=%d L%d b2 attn" % (x.shape[1], lid), h)
         x = hc_expand(h, x, attn_post, attn_comb)
         if dup_hc:
             x = x + 0.0 * hc_expand(h, x, attn_post, attn_comb)
+        if _bis:
+            _donation.seg("n=%d L%d b3 hc_expand(attn)" % (x.shape[1], lid), x)
         h, ffn_pre, ffn_post, ffn_comb = mixes_and_collapse(
             x, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_pre,
             self.hc_iters, self.norm_eps, self.hc_eps)
         if dup_hc:
             h = h + 0.0 * mixes_and_collapse(x, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_pre,
                                              self.hc_iters, self.norm_eps, self.hc_eps)[0]
+        if _bis:
+            _donation.seg("n=%d L%d b4 mixes_collapse(ffn)" % (x.shape[1], lid), h, ffn_pre, ffn_post, ffn_comb)
         with span("ffn"):
             h = self.ffn(self.ffn_norm(h), getattr(shared, "image_mask", None))
+        if _bis:
+            _donation.seg("n=%d L%d b5 ffn" % (x.shape[1], lid), h)
         x_in = x
         x = hc_expand(h, x, ffn_post, ffn_comb)
         if dup_hc:
