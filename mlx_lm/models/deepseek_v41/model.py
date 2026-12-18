@@ -138,18 +138,31 @@ class Block(nn.Module):
         return x, ffn_pre
 
     def _fused_call(self, x, pre_mix, start_pos, cache, shared):
+        pol = _moe._ACTIVE_POLICY
+        dup_hc = bool(pol is not None and "dup_hc" in pol.ablate and x.shape[1] <= 16)       # PROFILING ONLY: numerically identical, executed twice
         h, attn_pre, attn_post, attn_comb = mixes_and_collapse(
             x, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, pre_mix,
             self.hc_iters, self.norm_eps, self.hc_eps)
+        if dup_hc:
+            h = h + 0.0 * mixes_and_collapse(x, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, pre_mix,
+                                             self.hc_iters, self.norm_eps, self.hc_eps)[0]
         with span("attn"):
             h = self.attn(self.attn_norm(h), start_pos, cache, shared)
         x = hc_expand(h, x, attn_post, attn_comb)
+        if dup_hc:
+            x = x + 0.0 * hc_expand(h, x, attn_post, attn_comb)
         h, ffn_pre, ffn_post, ffn_comb = mixes_and_collapse(
             x, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_pre,
             self.hc_iters, self.norm_eps, self.hc_eps)
+        if dup_hc:
+            h = h + 0.0 * mixes_and_collapse(x, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_pre,
+                                             self.hc_iters, self.norm_eps, self.hc_eps)[0]
         with span("ffn"):
             h = self.ffn(self.ffn_norm(h), getattr(shared, "image_mask", None))
+        x_in = x
         x = hc_expand(h, x, ffn_post, ffn_comb)
+        if dup_hc:
+            x = x + 0.0 * hc_expand(h, x_in, ffn_post, ffn_comb)
         return x, ffn_pre
 
 
@@ -279,8 +292,11 @@ class Model(nn.Module):
         hook = getattr(self, "_fence_hook", None) if fence else None
         for layer in self.layers:
             if layer.engram is not None:
+                h_in = h
                 h = layer.engram(h, hashes[:, :, layer.engram.layer_hash_index],
                                  engram_mask)
+                if _moe._ACTIVE_POLICY is not None and "dup_engram" in _moe._ACTIVE_POLICY.ablate and n <= 16:      # PROFILING ONLY
+                    h = h + 0.0 * layer.engram(h_in, hashes[:, :, layer.engram.layer_hash_index], engram_mask)
             # the draft head reads the INPUT of its target layers (reference
             # Transformer.forward), not their output
             if layer.layer_id in tap_ids:
@@ -340,6 +356,8 @@ class Model(nn.Module):
             logits = mx.argmax(self.head(h.astype(mx.float32)), axis=-1).astype(mx.int32)
         else:
             logits = self.head(h.astype(mx.float32))   # fp32 logits, as the reference
+            if _moe._ACTIVE_POLICY is not None and "dup_head" in _moe._ACTIVE_POLICY.ablate and n <= 16:       # PROFILING ONLY
+                logits = logits + 0.0 * self.head(h.astype(mx.float32))
         cache.offset = start_pos + n
         if lp is not None:
             return (logits, taps, lp) if return_taps else (logits, lp)

@@ -148,22 +148,31 @@ class Attention(nn.Module):
         # Query rows: exactly the n positions this forward's rows occupy.
         c_q, s_q = self._cos_sin(mx.arange(start_pos, end_pos))
 
-        with span("attn.proj_qkv"):
+        def _proj():
             # --- queries ---
-            qr = self.q_norm(self.wq_a(x))
-            q = self.wq_b(qr).reshape(bsz, n, self.n_heads, self.head_dim)
-            q = rope_tail(q, rd, c_q, s_q)
+            qr_ = self.q_norm(self.wq_a(x))
+            q_ = self.wq_b(qr_).reshape(bsz, n, self.n_heads, self.head_dim)
+            q_ = rope_tail(q_, rd, c_q, s_q)
 
             # --- window KV: rope tail, FP8 fake-quant over the whole vector ---
-            kv = self.kv_norm(self.wkv(x))
-            kv = rope_tail(kv, rd, c_q, s_q)
-            kv = fake_quant_fp8_ue8m0(kv, 32)
+            kv_ = self.kv_norm(self.wkv(x))
+            kv_ = rope_tail(kv_, rd, c_q, s_q)
+            kv_ = fake_quant_fp8_ue8m0(kv_, 32)
+            return qr_, q_, kv_
+
+        with span("attn.proj_qkv"):
+            qr, q, kv = _proj()
+            if "dup_qkv" in abl:                                       # PROFILING ONLY: identical values, executed twice
+                qr2, q2, kv2_ = _proj()
+                qr, q, kv = qr + 0.0 * qr2, q + 0.0 * q2, kv + 0.0 * kv2_
 
         with span("attn.kv_cache"):
             lc = cache.layers[self.layer_id]
             prev = lc.window_chrono(start_pos)                      # [b, Wp, hd]
             wp = prev.shape[1]
             kv_all = mx.concatenate([prev.astype(kv.dtype), kv], axis=1) if wp else kv
+            if "dup_kvwin" in abl and wp:                           # PROFILING ONLY
+                kv_all = kv_all + 0.0 * mx.concatenate([lc.window_chrono(start_pos).astype(kv.dtype), kv], axis=1)
             w_eff = min(self.window_size, wp + n)
             idxs = mx.broadcast_to(window_idx_matrix(wp, n, self.window_size)[None],
                                    (bsz, n, w_eff))

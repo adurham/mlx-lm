@@ -101,7 +101,7 @@ class RoutePolicy:
         abl=experts/shared  PROFILING ONLY: remove components from the forward so its wall time shows what each costs in situ (outputs are garbage). Names:
                             experts (routed experts -> zeros), shared (shared expert), moe_allsum, attn_allsum, sdpa (sparse attention core), indexer (top-k selection),
                             oproj (attention output projections). Both TP ranks must run the same ablation.
-        abl=dup_experts/dup_shared/dup_moe_allsum/dup_attn_allsum/dup_sdpa/dup_oproj/dup_indexer
+        abl=dup_experts/dup_shared/dup_moe_allsum/dup_attn_allsum/dup_sdpa/dup_oproj/dup_indexer/dup_qkv/dup_kvwin/dup_hc/dup_gate/dup_engram/dup_head
                             PROFILING ONLY, numerically IDENTICAL: the component is executed a second time and its result folded in with weight 0.0, so the forward wall time
                             grows by that component's marginal cost with the SAME routing (the removal ablations above change the hidden states and with them the routing).
 
@@ -329,6 +329,10 @@ class MoE(nn.Module):
             weights, indices = self.gate(
                 xf, None if image_mask is None else image_mask.reshape(-1),
                 _ACTIVE_POLICY if xf.shape[0] <= _ROUTE_LOG_MAX_ROWS else None, self.layer_id)
+        if _ACTIVE_POLICY is not None and "dup_gate" in _ACTIVE_POLICY.ablate and xf.shape[0] <= _ROUTE_LOG_MAX_ROWS:       # PROFILING ONLY
+            w2, i2 = self.gate(xf, None if image_mask is None else image_mask.reshape(-1), None, self.layer_id)
+            weights = weights + 0.0 * w2
+            indices = indices + 0 * i2
         if _ROUTE_LOG_ON and xf.shape[0] <= _ROUTE_LOG_MAX_ROWS:
             _ROUTE_LOG.append((self.layer_id, indices, weights))
         abl = _ACTIVE_POLICY.ablate if (_ACTIVE_POLICY is not None and _ACTIVE_POLICY.ablate and xf.shape[0] <= _ROUTE_LOG_MAX_ROWS) else frozenset()
