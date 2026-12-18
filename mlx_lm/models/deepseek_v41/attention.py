@@ -218,6 +218,8 @@ class Attention(nn.Module):
                         elif band is None:
                             cidx = self.indexer(x, qr, start_pos, offset,
                                                 self._freqvec, index_k, shared)
+                            if "dup_indexer" in abl:
+                                cidx = cidx + 0 * self.indexer(x, qr, start_pos, offset, self._freqvec, index_k, shared)
                         else:
                             cidx = self.indexer(x, qr, start_pos, offset,
                                                 self._freqvec, index_k, shared,
@@ -255,22 +257,33 @@ class Attention(nn.Module):
             else:
                 o = sparse_attn(q, kv_all, sink, idxs, self.softmax_scale,
                                 chunk=_PREFILL_CHUNK, kv2=kv2, split=offset, **extra)
+                if "dup_sdpa" in abl:
+                    o = o + 0.0 * sparse_attn(q, kv_all, sink, idxs, self.softmax_scale,
+                                              chunk=_PREFILL_CHUNK, kv2=kv2, split=offset, **extra)
 
         # --- inverse rope, grouped block-diagonal output LoRA ---
+        def _oproj(o):
+            if not self._break_rope_inverse:
+                o = rope_tail(o, rd, c_q, s_q, inverse=True)
+            o = o.reshape(bsz, n, self.n_groups, -1)
+            if isinstance(self.wo_a, nn.Linear):
+                wo_a = self.wo_a.weight.reshape(self.n_groups, self.o_lora_rank, -1)
+                o = mx.einsum("bsgd,grd->bsgr", o.astype(mx.float32), wo_a.astype(mx.float32))
+            else:
+                o = self.wo_a(o)                                 # grouped module -> [b, s, g, r]
+            return self.wo_b(o.reshape(bsz, n, -1).astype(x.dtype))
+
         with span("attn.o_proj"):
             if "oproj" in abl:
                 out = mx.zeros((bsz, n, x.shape[-1]), dtype=x.dtype)
             else:
-                if not self._break_rope_inverse:
-                    o = rope_tail(o, rd, c_q, s_q, inverse=True)
-                o = o.reshape(bsz, n, self.n_groups, -1)
-                if isinstance(self.wo_a, nn.Linear):
-                    wo_a = self.wo_a.weight.reshape(self.n_groups, self.o_lora_rank, -1)
-                    o = mx.einsum("bsgd,grd->bsgr", o.astype(mx.float32), wo_a.astype(mx.float32))
-                else:
-                    o = self.wo_a(o)                                 # grouped module -> [b, s, g, r]
-                out = self.wo_b(o.reshape(bsz, n, -1).astype(x.dtype))
+                out = _oproj(o)
+                if "dup_oproj" in abl:
+                    out = out + 0.0 * _oproj(o)
         if self.group is not None and "attn_allsum" not in abl:   # heads sharded: sum partials
             with span("attn.all_sum"):
-                out = _coll.all_sum(out, group=self.group)
+                red = _coll.all_sum(out, group=self.group)
+                if "dup_attn_allsum" in abl:
+                    red = red + 0.0 * _coll.all_sum(out, group=self.group)
+                out = red
         return out

@@ -101,6 +101,9 @@ class RoutePolicy:
         abl=experts/shared  PROFILING ONLY: remove components from the forward so its wall time shows what each costs in situ (outputs are garbage). Names:
                             experts (routed experts -> zeros), shared (shared expert), moe_allsum, attn_allsum, sdpa (sparse attention core), indexer (top-k selection),
                             oproj (attention output projections). Both TP ranks must run the same ablation.
+        abl=dup_experts/dup_shared/dup_moe_allsum/dup_attn_allsum/dup_sdpa/dup_oproj/dup_indexer
+                            PROFILING ONLY, numerically IDENTICAL: the component is executed a second time and its result folded in with weight 0.0, so the forward wall time
+                            grows by that component's marginal cost with the SAME routing (the removal ablations above change the hidden states and with them the routing).
 
     ``id`` is the canonical spec (also the warm-up key of the forward).
     """
@@ -334,6 +337,8 @@ class MoE(nn.Module):
                 y = mx.zeros((xf.shape[0], indices.shape[-1], self.dim), dtype=mx.float16)
             else:
                 y = self.experts(xf, indices)                    # [tokens, topk, dim]
+                if "dup_experts" in abl:
+                    y = y + 0.0 * self.experts(xf, indices)
         # Attribution spans only (zero wall cost): the tail below was previously
         # charged to the enclosing block span because its work drains at the
         # block's exit eval. Naming it here is what makes the per-op share
@@ -346,22 +351,34 @@ class MoE(nn.Module):
         # collects first, then adds. (Do not "simplify" this -- it is the
         # correctness-neutral attribution pass, and the operand order of the
         # add vs collective is load-bearing.)
+        def _shared():
+            sh = self.shared_experts(xf).astype(mx.float32)
+            if "dup_shared" in abl:
+                sh = sh + 0.0 * self.shared_experts(xf).astype(mx.float32)
+            return sh
+
+        def _allsum(v):
+            r = _all_sum_tail(v, self.group)
+            if "dup_moe_allsum" in abl:
+                r = r + 0.0 * _all_sum_tail(v, self.group)
+            return r
+
         if self.group is not None and self.shared_sharded:
             if "shared" not in abl:
                 with span("moe.shared_experts"):
-                    y = y + self.shared_experts(xf).astype(mx.float32)
+                    y = y + _shared()
             if "moe_allsum" not in abl:
                 with span("moe.all_sum"):
-                    y = _all_sum_tail(y, self.group)
+                    y = _allsum(y)
         elif self.group is not None:
             if "moe_allsum" not in abl:
                 with span("moe.all_sum"):
-                    y = _all_sum_tail(y, self.group)
+                    y = _allsum(y)
             if "shared" not in abl:
                 with span("moe.shared_experts"):
-                    y = y + self.shared_experts(xf).astype(mx.float32)
+                    y = y + _shared()
         else:
             if "shared" not in abl:
                 with span("moe.shared_experts"):
-                    y = y + self.shared_experts(xf).astype(mx.float32)
+                    y = y + _shared()
         return y.reshape(shape).astype(x.dtype)

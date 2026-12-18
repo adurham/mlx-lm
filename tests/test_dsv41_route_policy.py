@@ -260,6 +260,17 @@ class AblationTest(unittest.TestCase):
         shared = np.array(moe.shared_experts(x).astype(mx.float32))
         self.assertTrue(np.allclose(full - no_shared, shared, atol=1e-4))
 
+    def test_dup_variants_are_numerically_identical(self) -> None:
+        """abl=dup_*: the component runs twice and the copy is folded in with weight 0.0 -- same routing, same output, more work."""
+        moe, x = self._moe(), _x(4)
+        base = np.array(moe(x))
+        for name in ("dup_experts", "dup_shared", "dup_moe_allsum"):
+            with M.route_scope(M.RoutePolicy.parse(f"k=6,abl={name}")):
+                got = np.array(moe(x))
+            self.assertTrue(np.array_equal(got, base), name)
+        with M.route_scope(M.RoutePolicy.parse("k=6,abl=dup_experts/dup_shared/dup_moe_allsum")):
+            self.assertTrue(np.array_equal(np.array(moe(x)), base))
+
     def test_prefill_sized_calls_are_never_ablated(self) -> None:
         moe, x = self._moe(), _x(40, seed=4)
         base = np.array(moe(x))
