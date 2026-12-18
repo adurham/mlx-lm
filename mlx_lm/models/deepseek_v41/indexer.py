@@ -86,6 +86,7 @@ from .fakequant import fake_quant_fp4_ue8m0
 from .layers import RMSNorm, cos_sin_at, rope_tail
 from . import collective as _coll
 from . import indexer_hierarchical as _hier
+from . import indexer_fused as _fused
 from ._gates import _FENCE_MIN_ROWS
 from ...profiler import span
 
@@ -173,6 +174,20 @@ _L2_FULL = os.environ.get("DSV41_INDEXER_L2_FULL", "1") == "1"
 #   DSV41_INDEXER_CAND_GATHER_MIN_NB=N   only when the pool has >= N positions
 _CAND_GATHER = os.environ.get("DSV41_INDEXER_CAND_GATHER", "0") == "1"
 _CAND_GATHER_MIN_NB = int(os.environ.get("DSV41_INDEXER_CAND_GATHER_MIN_NB", "65536"))
+
+# --- fused small-n scoring kernel (decode / verify, n <= _FENCE_MIN_ROWS) -----
+# WHY. The reference score pass casts the keys to fp32, writes an fp32 [rows * heads, pool]
+# einsum intermediate and re-reads it twice (relu * w, then the head sum): ~1.7 GB of memory
+# traffic per 500K-entry layer for 16 GFLOP of arithmetic, i.e. the pass is bandwidth-bound
+# and costs ~10 us per 1K pool entries, every index layer, every round.
+# WHAT. ``indexer_fused.scores`` reads the bf16 keys once and keeps everything else in
+# registers (simdgroup MMA, fp32 accumulate). Same values up to the ORDER of the fp32 sum
+# (max |diff| ~1e-6); it has no big transient, so the tiled route (and its host fences) is
+# not needed either. The visibility mask, candidate selection and top-k are unchanged.
+#   DSV41_INDEXER_FUSED_SCORE=1          enable (default OFF; Metal only, bf16 keys, 32 heads x 128)
+#   DSV41_INDEXER_FUSED_MIN_NB=N         only when the pool has >= N positions (default 32768)
+_FUSED_SCORE = os.environ.get("DSV41_INDEXER_FUSED_SCORE", "0") == "1"
+_FUSED_MIN_NB = int(os.environ.get("DSV41_INDEXER_FUSED_MIN_NB", "32768"))
 _SMALLN_ROW_BF16 = os.environ.get("DSV41_INDEXER_SMALLN_ROW_BF16", "0") == "1"
 
 
@@ -821,6 +836,12 @@ class Indexer(nn.Module):
         # one consumed under HIER=1 (the hier branch above returns first for
         # ``n > _FENCE_MIN_ROWS``), so the production path is untouched.
         tile = tiled(bsz, n_full, self.n_heads, nb, align)
+        # Fused small-n scoring (DSV41_INDEXER_FUSED_SCORE): no big transient, so no tiled route.
+        fused = (_FUSED_SCORE and band is None and bsz == 1 and n_full <= _FENCE_MIN_ROWS
+                 and nb >= _FUSED_MIN_NB and _row_dtype(n_full) == mx.float32
+                 and _fused.supported(n, self.n_heads, self.head_dim, index_k.dtype))
+        if fused:
+            tile = nb
 
         if _HIER and n > _FENCE_MIN_ROWS:
             # ---- hierarchical / streamed exact pass (M2), env-gated -----------
@@ -923,14 +944,19 @@ class Indexer(nn.Module):
 
         # ---- untiled reference path ----
         with span("attn.indexer.score"):
-            scores = mx.einsum("bshd,btd->bsht", q.astype(mx.float32),
-                               index_k.astype(mx.float32))
-            scores = mx.maximum(scores, 0.0) * w[..., None].astype(mx.float32)
-            # head-sum stays fp32; the STORED row takes the same precision as the
-            # tiled path's buffer (``_row_dtype(n)``: bf16 by default, fp32 at
-            # small n under L2-full) so the two paths and the
-            # DSV41_INDEXER_ROW_BF16 A/B are directly comparable.
-            scores = mx.sum(scores, axis=2).astype(_row_dtype(n))     # [b, n, nb]
+            if fused:
+                # q is on the fp4 grid and the keys are bf16: both exact in bf16, products exact in fp32.
+                scores = _fused.scores(q[0].astype(mx.bfloat16), index_k[0],
+                                       w[0].astype(mx.float32))[None]     # [1, n, nb] fp32
+            else:
+                scores = mx.einsum("bshd,btd->bsht", q.astype(mx.float32),
+                                   index_k.astype(mx.float32))
+                scores = mx.maximum(scores, 0.0) * w[..., None].astype(mx.float32)
+                # head-sum stays fp32; the STORED row takes the same precision as the
+                # tiled path's buffer (``_row_dtype(n)``: bf16 by default, fp32 at
+                # small n under L2-full) so the two paths and the
+                # DSV41_INDEXER_ROW_BF16 A/B are directly comparable.
+                scores = mx.sum(scores, axis=2).astype(_row_dtype(n))     # [b, n, nb]
 
             vis = mx.arange(nb)[None, :] < lens                            # [n, nb]
             scores = mx.where(vis[None], scores, NEG_INF)
