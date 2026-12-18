@@ -696,6 +696,15 @@ def _tiled_scores_merge(q32: mx.array, index_k: mx.array, w32: mx.array,
     return best_v, best_i, mask
 
 
+def _row0(a: mx.array) -> mx.array:
+    """``a[0]`` of a ``[1, n, d]`` pool view WITHOUT the copy integer indexing makes.
+
+    ``pool[:, :n][0]`` materializes the whole slice (measured on a bf16 [1, 741982, 128] pool sliced to 491K rows: 1.3-1.6 ms for 126 MB), once per index layer per decode round, while
+    the same rows through ``reshape`` are a view (0.1 ms) and every consumer reads the identical values. With the consumers' row gather it was 0.94 ms vs 0.20 ms, the fused
+    scoring kernel 2.3-2.8 ms vs 1.6 ms."""
+    return a.reshape(a.shape[1], a.shape[2]) if a.shape[0] == 1 else a[0]
+
+
 class Indexer(nn.Module):
     def __init__(self, args: ModelArgs, layer_id: int):
         super().__init__()
@@ -762,7 +771,7 @@ class Indexer(nn.Module):
         ent_ok = (mx.broadcast_to(ok[0][:, :, None], (n, kb, bs)).reshape(n, t)
                   & (ent < nb) & (ent < lens))
         ent_c = mx.minimum(ent, nb - 1)
-        kg = mx.take(index_k[0], ent_c.reshape(-1), axis=0).reshape(n, t, d)
+        kg = mx.take(_row0(index_k), ent_c.reshape(-1), axis=0).reshape(n, t, d)
         s = mx.einsum("nhd,ntd->nht", q32[0], kg.astype(mx.float32))
         s = mx.maximum(s, 0.0) * w32[0][:, :, None]
         s = mx.sum(s, axis=1)                                                      # [n, t] fp32
@@ -961,7 +970,7 @@ class Indexer(nn.Module):
         with span("attn.indexer.score"):
             if fused:
                 # q is on the fp4 grid and the keys are bf16: both exact in bf16, products exact in fp32.
-                scores = _fused.scores(q[0].astype(mx.bfloat16), index_k[0],
+                scores = _fused.scores(q[0].astype(mx.bfloat16), _row0(index_k),
                                        w[0].astype(mx.float32))[None]     # [1, n, nb] fp32
             else:
                 scores = mx.einsum("bshd,btd->bsht", q.astype(mx.float32),

@@ -69,6 +69,7 @@ _PREFILL_CHUNK = int(os.environ.get("DSV41_SPARSE_PREFILL_CHUNK", "256"))
 # row count (``m > _FENCE_MIN_ROWS``). Keeping THIS default OFF stays correct
 # (the default call site is byte-identical); it was never what needed changing.
 _COLSPLIT = os.environ.get("DSV41_SPARSE_COLSPLIT", "0") == "1"
+_DECODE_COLSPLIT = os.environ.get("DSV41_SPARSE_DECODE_COLSPLIT", "1") == "1"   # decode / verify: declare the [window | compressed] column boundary (see sparse_attention)
 
 
 def window_idx_matrix(wp: int, n: int, window: int) -> mx.array:
@@ -280,7 +281,7 @@ class Attention(nn.Module):
         with span("attn.sdpa"):
             # C1: declare the window-block width as the column boundary ONLY when
             # the gate is on, so the default call stays byte-identical.
-            extra = {"colsplit": n_window} if _COLSPLIT else {}
+            extra = {"colsplit": n_window} if (_COLSPLIT or (_DECODE_COLSPLIT and n <= 16)) else {}
             if "sdpa" in abl:
                 o = mx.zeros_like(q)
             else:
