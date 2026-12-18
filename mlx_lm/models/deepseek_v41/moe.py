@@ -37,6 +37,8 @@ from .config import ModelArgs
 from ...profiler import span
 
 logger = logging.getLogger(__name__)
+#: DSV41_GATE_W32=0 keeps the router matrix F16 and casts it on every call (the old behaviour).
+_GATE_W32 = os.environ.get("DSV41_GATE_W32", "1") == "1"
 
 #: MoE tail collective payload dtype. The routed-expert partial is computed in
 #: fp32 (the top-k combine is a weighted sum over fp32 gate weights) and shipped
@@ -237,12 +239,22 @@ class Gate(nn.Module):
         self.bias = mx.zeros((n_experts,), dtype=mx.float32)
         self.bias_vl = mx.zeros((n_experts,), dtype=mx.float32)
 
+    def _weight32(self) -> mx.array:
+        """The router matrix in fp32, converted ONCE. The release stores it as F16 and the forward used to run ``weight.astype(float32)`` on every call: a 3.9 MB read + 7.9 MB write
+        + the matmul's 7.9 MB re-read per layer per forward (~0.8 GB, ~2 ms at 491K decode). The fp32 values are identical, so the scores are bit-identical; the F16 original is freed once
+        this first graph is evaluated (+4 MB per layer net)."""
+        w = self.weight
+        if w.dtype != mx.float32 and _GATE_W32:
+            w = w.astype(mx.float32)
+            self.weight = w
+        return w if w.dtype == mx.float32 else w.astype(mx.float32)
+
     def __call__(self, x: mx.array, image_mask: mx.array | None = None,
                  policy: "RoutePolicy | None" = None, layer_id: int = -1):
         """x [tokens, dim]; image_mask [tokens] bool, True inside image spans
         (selects ``bias_vl``, reference ``Gate.forward``). ``policy`` (body gate only,
         see ``RoutePolicy``) reduces the experts each row keeps."""
-        scores = (x.astype(mx.float32) @ self.weight.astype(mx.float32).T) / self.gate_temp
+        scores = (x.astype(mx.float32) @ self._weight32().T) / self.gate_temp
         if self.score_func == "softmax":
             scores = mx.softmax(scores, axis=-1)
         elif self.score_func == "sigmoid":
