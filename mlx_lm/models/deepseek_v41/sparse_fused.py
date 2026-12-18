@@ -14,7 +14,7 @@ Exactness. Every rounding point of the reference is reproduced: the QK GEMM's bf
 the PV GEMM's bf16 output and the fp32 division. What differs is only the ORDER of the fp32 sums inside the dot products and the softmax sum (~1e-7 relative), which flips a bf16
 rounding with probability ~2.5e-5 per value; ``tests/test_dsv41_sparse_fused.py`` pins the agreement.
 
-Scope: batch 1, bf16 q / kv / kv2, head_dim 512, <= 16 heads, <= 8 query rows, <= 640 key columns, Metal only; anything else keeps the reference path.
+Scope: batch 1, bf16 q / kv / kv2, head_dim 512, <= 32 heads per rank (production: 32), <= 8 query rows, <= 640 key columns, Metal only; anything else keeps the reference path.
 """
 
 from __future__ import annotations
@@ -23,7 +23,8 @@ import mlx.core as mx
 
 _D = 512
 _MAX_M = 8
-_MAX_H = 16
+_MAX_H = 32
+_HG = 16                       # heads per threadgroup (the p buffer of K keys x 16 heads x bf16 fits the 32 KB threadgroup memory)
 _MAX_K = 640
 _KC = 32                      # keys per logits threadgroup
 
@@ -74,11 +75,14 @@ def _logits_source(m: int, h: int, k: int) -> str:
     constexpr uint H = {h};
     constexpr uint K = {k};
     constexpr uint NCH = (K + {_KC - 1}) / {_KC};
+    constexpr uint HG = (H + {_HG - 1}) / {_HG};
     const uint tg = threadgroup_position_in_grid.x;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
-    const uint i = tg / NCH;
-    const uint chunk = tg % NCH;
+    const uint hg = tg % HG;
+    const uint t2 = tg / HG;
+    const uint i = t2 / NCH;
+    const uint chunk = t2 % NCH;
     const float scl = scale[0];
     const int split = int(splitv[0]);
     const int n2 = int(splitv[1]);
@@ -102,7 +106,7 @@ def _logits_source(m: int, h: int, k: int) -> str:
             kw[kk][1] = uint4(0u);
         }}
     }}
-    for (uint hh = 0; hh < H; hh++) {{
+    for (uint hh = hg * {_HG}; hh < min(H, hg * {_HG} + {_HG}); hh++) {{
         const device uint4* qp = (const device uint4*)(q + ((ulong)i * H + hh) * 512 + lane * 16);
         const uint4 q0 = qp[0];
         const uint4 q1 = qp[1];
@@ -151,19 +155,23 @@ def _pv_source(m: int, h: int, k: int) -> str:
     constexpr uint H = {h};
     constexpr uint K = {k};
     constexpr uint RC = 64;                                   // key rows staged per step
+    constexpr uint HG = (H + {_HG - 1}) / {_HG};
     const uint tg = threadgroup_position_in_grid.x;
-    const uint i = tg / 8;
-    const uint dsl = tg % 8;
+    const uint hg = tg % HG;
+    const uint t2 = tg / HG;
+    const uint i = t2 / 8;
+    const uint dsl = t2 % 8;
     const uint t = thread_position_in_threadgroup.x;
-    const uint hh = t >> 3;
+    const uint hl = t >> 3;                                   // head within this group (0..15)
+    const uint hh = hg * {_HG} + hl;                           // global head
     const uint sub = t & 7;
     const int split = int(splitv[0]);
     const int n2 = int(splitv[1]);
     const float NEG_INF = as_type<float>(0xFF800000u);
-    threadgroup bfloat16_t p_tg[16 * K];
+    threadgroup bfloat16_t p_tg[{_HG} * K];
     threadgroup int idx_tg[K];
     threadgroup uint4 v_tg[RC * 8];                           // RC rows x 64 dims (8 x uint4 = 128 B)
-    threadgroup float l_tg[16];
+    threadgroup float l_tg[{_HG}];
     for (uint j = t; j < K; j += 128) idx_tg[j] = idx[i * K + j];
     if (hh < H) {{
         const device float* lgr = lg + ((ulong)i * H + hh) * K;
@@ -178,12 +186,12 @@ def _pv_source(m: int, h: int, k: int) -> str:
         for (uint j = sub; j < K; j += 8) {{
             const float e = metal::precise::exp(lgr[j] - mh);
             s += e;
-            p_tg[hh * K + j] = bfloat16_t(e);
+            p_tg[hl * K + j] = bfloat16_t(e);
         }}
         s += simd_shuffle_xor(s, ushort(1));
         s += simd_shuffle_xor(s, ushort(2));
         s += simd_shuffle_xor(s, ushort(4));
-        if (sub == 0) l_tg[hh] = metal::precise::exp(sk - mh) + s;
+        if (sub == 0) l_tg[hl] = metal::precise::exp(sk - mh) + s;
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float acc[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
@@ -211,7 +219,7 @@ def _pv_source(m: int, h: int, k: int) -> str:
         if (hh < H) {{
             const uint nr = min(RC, K - c0);
             for (uint rr = 0; rr < nr; rr++) {{
-                const float pj = float(p_tg[hh * K + c0 + rr]);
+                const float pj = float(p_tg[hl * K + c0 + rr]);
                 const uint4 w = v_tg[rr * 8 + sub];
                 acc[0] = fma(pj, as_type<float>(w.x << 16), acc[0]);
                 acc[1] = fma(pj, as_type<float>(w.x & 0xFFFF0000u), acc[1]);
@@ -226,7 +234,7 @@ def _pv_source(m: int, h: int, k: int) -> str:
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }}
     if (hh < H) {{
-        const float lh = l_tg[hh];
+        const float lh = l_tg[hl];
         const uint d0 = dsl * 64 + sub * 8;
         for (uint x = 0; x < 8; x++) {{
             const float a = float(bfloat16_t(acc[x]));
@@ -270,12 +278,13 @@ def fused_decode(q: mx.array, kv: mx.array, sink: mx.array, idx: mx.array, scale
     kv_2d = kv.reshape(n1, _D)
     q3 = q.reshape(m, h, _D)
     nch = (k + _KC - 1) // _KC
+    hgn = (h + _HG - 1) // _HG
     (lg,) = k1(
         inputs=[q3, kv_2d, kv2_2d, idx32, mx.array([scale], dtype=mx.float32), splitv],
-        grid=(m * nch * 128, 1, 1), threadgroup=(128, 1, 1),
+        grid=(m * nch * hgn * 128, 1, 1), threadgroup=(128, 1, 1),
         output_shapes=[(m, h, k)], output_dtypes=[mx.float32])
     (out,) = k2(
         inputs=[lg, kv_2d, kv2_2d, idx32, sink.astype(mx.float32).reshape(h), splitv],
-        grid=(m * 8 * 128, 1, 1), threadgroup=(128, 1, 1),
+        grid=(m * 8 * hgn * 128, 1, 1), threadgroup=(128, 1, 1),
         output_shapes=[(m, h, _D)], output_dtypes=[mx.bfloat16])
     return out.reshape(1, m, h, _D)

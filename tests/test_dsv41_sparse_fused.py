@@ -74,6 +74,12 @@ class FusedMatchesReference(unittest.TestCase):
                 stats.append(self._check(ref, got, kw))
         print("identical fraction min %.5f, worst rel dev max %.2e" % (min(s[0] for s in stats), max(s[1] for s in stats)))
 
+    def test_production_head_count_32_and_a_partial_second_head_group(self):
+        for h in (32, 24, 17):
+            for m in (1, 4):
+                ref, got, kw = self._run(seed=h * 3 + m, m=m, h=h, w=128, k2=512, mask_p=0.3)
+                self._check(ref, got, kw)
+
     def test_other_shapes(self):
         for h in (1, 3, 8):
             for (w, k2) in ((37, 100), (128, 7), (5, 512)):
@@ -104,6 +110,7 @@ class FusedMatchesReference(unittest.TestCase):
         self.assertFalse(SF.supported(q.astype(mx.float16), kv, kv2, idx))
         self.assertFalse(SF.supported(q[:, :, :, :256], kv, kv2, idx))
         self.assertFalse(SF.supported(mx.zeros((1, 9, 16, 512), dtype=mx.bfloat16), kv, kv2, idx))
+        self.assertFalse(SF.supported(mx.zeros((1, 4, 33, 512), dtype=mx.bfloat16), kv, kv2, idx))
         calls = {"n": 0}
         orig = SF.fused_decode
         SF.fused_decode = lambda *a, **k: (calls.__setitem__("n", calls["n"] + 1), orig(*a, **k))[1]
