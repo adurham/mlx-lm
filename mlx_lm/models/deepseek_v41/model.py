@@ -78,6 +78,7 @@ class SharedState:
         self.index_src_cache = None    # LayerCache of the most recent index-key owner
         self.topk_idxs = None          # [b, n, k] from the most recent index source
         self.candidates = None         # [b, n, nb] bool from the candidate source
+        self.candidate_ids = None      # ([b, n, K] block ids, [b, n, K] valid) from the candidate source, small-n gather only
         self.image_mask = None         # [b, n] bool, True on image-span rows (VL routing bias)
 
 

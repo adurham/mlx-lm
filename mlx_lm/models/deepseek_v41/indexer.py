@@ -152,6 +152,27 @@ _SMALLN_WIDE_TILE = os.environ.get("DSV41_INDEXER_SMALLN_WIDE_TILE", "1") == "1"
 #   DSV41_INDEXER_SMALLN_ROW_BF16=1 -> force the small-n row back to `_ROW_DTYPE`
 #                                     (diagnostic; re-creates the ties).
 _L2_FULL = os.environ.get("DSV41_INDEXER_L2_FULL", "1") == "1"
+
+# --- candidate-gather consumers (decode / verify, n <= _FENCE_MIN_ROWS) ------
+# WHY. Layer 20 is the candidate source: it scores EVERY compressed position, keeps
+# the ``candidate_topk_blocks`` (2048) best blocks of ``candidate_block_size`` (8)
+# per query row (16,384 positions = 3% of a 500K pool) and publishes a bool mask.
+# Layers 24/28/32/36 then rank only inside that mask -- but at small n the fallback
+# above scores the WHOLE pool first (key cast to fp32, [n, heads, nb] GEMM, two
+# elementwise passes, head sum: ~2.3 KB of traffic per position, per layer, per
+# round) and masks afterwards. At 500K that is 4 x 500K positions of work to rank
+# 4 x 16K of them: ~60% of the indexer's depth-proportional cost.
+# WHAT. With the gate on, layer 20 also publishes the selected block ids
+# (``shared.candidate_ids``: [b, n, K] int32 + validity), and each consumer gathers
+# exactly those blocks' key rows, scores them (same fp32 arithmetic: q . k, relu,
+# * w, head sum), and takes the top-k among them. The selected set is the one the
+# masked full-width path selects (the mask is the same blocks); only the order of
+# the fp32 accumulation inside a GEMM can differ, so exact score ties at the k-th
+# boundary may break differently. Rank-identical (both ranks run the same ops).
+#   DSV41_INDEXER_CAND_GATHER=1          enable (default OFF)
+#   DSV41_INDEXER_CAND_GATHER_MIN_NB=N   only when the pool has >= N positions
+_CAND_GATHER = os.environ.get("DSV41_INDEXER_CAND_GATHER", "0") == "1"
+_CAND_GATHER_MIN_NB = int(os.environ.get("DSV41_INDEXER_CAND_GATHER_MIN_NB", "65536"))
 _SMALLN_ROW_BF16 = os.environ.get("DSV41_INDEXER_SMALLN_ROW_BF16", "0") == "1"
 
 
@@ -471,7 +492,7 @@ def _score_body_eager(q32: mx.array, kt: mx.array, w32: mx.array) -> mx.array:
 
 def _tiled_scores_buffer(q32: mx.array, index_k: mx.array, w32: mx.array,
                          lens: mx.array, nb: int, k: int, tile: int, *,
-                         cand_mask=None, cand_src=None):
+                         cand_mask=None, cand_src=None, ids_out: list | None = None):
     """One pass over the nb columns, buffering the per-tile score row.
 
     ``q32`` [b, n, h, d] fp32, ``index_k`` [b, nb, d], ``w32`` [b, n, h] fp32,
@@ -525,7 +546,7 @@ def _tiled_scores_buffer(q32: mx.array, index_k: mx.array, w32: mx.array,
     # Runs natively in _ROW_DTYPE: max and comparison of *stored* scores are
     # exact-in-dtype, so the block bookkeeping cannot drift.
     if cand:
-        mask = select_candidate_blocks(row, lens, topk_blocks, block_size)
+        mask = select_candidate_blocks(row, lens, topk_blocks, block_size, ids_out)
     else:
         mask = None
     if cand_mask is not None:
@@ -535,10 +556,12 @@ def _tiled_scores_buffer(q32: mx.array, index_k: mx.array, w32: mx.array,
 
 
 def select_candidate_blocks(scores: mx.array, lens: mx.array, topk_blocks: int,
-                            block_size: int) -> mx.array:
+                            block_size: int, ids_out: list | None = None) -> mx.array:
     """Level one of the two-level top-k. scores [b, n, nb] with unreachable
     positions already at -inf; lens [n, 1] (positions visible per query).
-    Returns a bool mask shaped like scores."""
+    Returns a bool mask shaped like scores. ``ids_out`` (a list) additionally
+    receives ``(block_ids [b, n, K] int32, block_valid [b, n, K] bool)`` for the
+    candidate-gather consumers."""
     width = scores.shape[-1]
     pad = (-width) % block_size
     if pad:
@@ -560,6 +583,8 @@ def select_candidate_blocks(scores: mx.array, lens: mx.array, topk_blocks: int,
     top_val = mx.take_along_axis(blocks, top_idx, axis=-1)
     keep = mx.zeros(blocks.shape, dtype=mx.bool_)
     keep = mx.put_along_axis(keep, top_idx, top_val > NEG_INF, axis=-1)
+    if ids_out is not None:
+        ids_out.append((top_idx.astype(mx.int32), top_val > NEG_INF))
     return mx.repeat(keep, block_size, axis=-1)[..., :width]
 
 
@@ -683,6 +708,45 @@ class Indexer(nn.Module):
         k = rope_tail(k, rd, *cos_sin_at(freqvec, pos))
         k = fake_quant_fp4_ue8m0(k, 32)
         cache.index_k[:k.shape[0], g0:g0 + g] = k
+
+    def _score_candidates(self, q32: mx.array, w32: mx.array, index_k: mx.array,
+                          lens: mx.array, cand) -> tuple[mx.array, mx.array]:
+        """Top-``index_topk`` among the candidate blocks' positions only.
+
+        ``q32`` [1, n, h, d], ``w32`` [1, n, h], ``index_k`` [1, nb, d], ``lens``
+        [n, 1], ``cand`` = (block ids [1, n, K] int32, block valid [1, n, K] bool)
+        from the candidate source's :func:`select_candidate_blocks`. Returns
+        ``(positions [1, n, k] int32 in position order, scores [1, n, k] fp32)``;
+        slots without a finite score hold ``-inf`` (callers filter on it).
+
+        Per query row it gathers its own K blocks' ``bs`` key rows each (the rows
+        differ: each query has its own candidate set), scores them with the SAME
+        expression as the full-width path (fp32 q . k, relu, * w, head sum), masks
+        positions beyond the row's visibility / the pool / invalid blocks, and takes
+        the exact top-k of that [n, K*bs] row.
+        """
+        ids, ok = cand
+        bs = self.candidate_block_size
+        n, nb, d = q32.shape[1], index_k.shape[1], index_k.shape[2]
+        kb = ids.shape[-1]
+        t = kb * bs
+        ent = (ids[0][:, :, None] * bs
+               + mx.arange(bs, dtype=mx.int32)[None, None, :]).reshape(n, t)       # positions
+        ent_ok = (mx.broadcast_to(ok[0][:, :, None], (n, kb, bs)).reshape(n, t)
+                  & (ent < nb) & (ent < lens))
+        ent_c = mx.minimum(ent, nb - 1)
+        kg = mx.take(index_k[0], ent_c.reshape(-1), axis=0).reshape(n, t, d)
+        s = mx.einsum("nhd,ntd->nht", q32[0], kg.astype(mx.float32))
+        s = mx.maximum(s, 0.0) * w32[0][:, :, None]
+        s = mx.sum(s, axis=1)                                                      # [n, t] fp32
+        s = mx.where(ent_ok, s, NEG_INF)
+        k = min(self.index_topk, t)
+        pos = mx.argpartition(-s, k - 1, axis=-1)[..., :k]
+        idx = mx.take_along_axis(ent_c, pos, axis=-1).astype(mx.int32)
+        val = mx.take_along_axis(s, pos, axis=-1)
+        order = mx.argsort(idx, axis=-1)                                            # position order
+        return (mx.take_along_axis(idx, order, axis=-1)[None],
+                mx.take_along_axis(val, order, axis=-1)[None])
 
     def __call__(self, x: mx.array, qr: mx.array, start_pos: int, offset: int,
                  freqvec: mx.array, index_k: mx.array, shared,
@@ -808,8 +872,27 @@ class Indexer(nn.Module):
                     consumer_skip=_HIER_CONSUMER_SKIP)
             if self.is_candidate_source:
                 shared.candidates = blk
+                shared.candidate_ids = None          # the hier path does not publish block ids
             valid = mx.isfinite(v) & (i < lens.astype(mx.int32)[None])
             return _finish_rows(mx.where(valid, i + offset, mx.array(-1, mx.int32)),
+                                band, n_full, group)
+
+        # ---- candidate-gather (DSV41_INDEXER_CAND_GATHER), small n only ------
+        # ``gather_src``: this layer publishes its selected block ids. A consumer
+        # whose forward found ids ranks inside those blocks' key rows only.
+        gather_src = (_CAND_GATHER and self.is_candidate_source and band is None
+                      and bsz == 1 and n_full <= _FENCE_MIN_ROWS
+                      and nb >= _CAND_GATHER_MIN_NB and _row_dtype(n_full) == mx.float32)
+        if (_CAND_GATHER and self.uses_candidates and band is None and bsz == 1
+                and n_full <= _FENCE_MIN_ROWS and nb >= _CAND_GATHER_MIN_NB
+                and _row_dtype(n_full) == mx.float32
+                and getattr(shared, "candidate_ids", None) is not None):
+            with span("attn.indexer.score"):
+                gidx, gval = self._score_candidates(
+                    q.astype(mx.float32), w.astype(mx.float32), index_k, lens,
+                    shared.candidate_ids)
+            visible = mx.isfinite(gval) & (gidx < lens.astype(mx.int32)[None])
+            return _finish_rows(mx.where(visible, gidx + offset, mx.array(-1, mx.int32)),
                                 band, n_full, group)
 
         if tile < nb:
@@ -818,14 +901,17 @@ class Indexer(nn.Module):
             mask = shared.candidates if (self.uses_candidates
                                          and shared.candidates is not None) else None
             impl = _tiled_scores_merge if _TILED_IMPL == "merge" else _tiled_scores_buffer
+            ids = [] if (gather_src and _TILED_IMPL != "merge") else None
+            extra = {"ids_out": ids} if ids is not None else {}
             with span("attn.indexer.score"):
                 v, i, blk = impl(
                     q.astype(mx.float32), index_k, w.astype(mx.float32), lens, nb, k, tile,
                     cand_mask=mask,
                     cand_src=((self.candidate_topk_blocks, self.candidate_block_size)
-                              if self.is_candidate_source else None))
+                              if self.is_candidate_source else None), **extra)
             if self.is_candidate_source:
                 shared.candidates = blk
+                shared.candidate_ids = ids[0] if ids else None
             if _TILED_IMPL == "merge":
                 # round-1 result order: value-descending with finite slots first
                 order = mx.argsort(i, axis=-1)
@@ -850,8 +936,10 @@ class Indexer(nn.Module):
             scores = mx.where(vis[None], scores, NEG_INF)
 
             if self.is_candidate_source:
+                ids = [] if gather_src else None
                 shared.candidates = select_candidate_blocks(
-                    scores, lens, self.candidate_topk_blocks, self.candidate_block_size)
+                    scores, lens, self.candidate_topk_blocks, self.candidate_block_size, ids)
+                shared.candidate_ids = ids[0] if ids else None
             elif self.uses_candidates and shared.candidates is not None:
                 scores = mx.where(shared.candidates, scores, NEG_INF)
 
