@@ -85,6 +85,7 @@ from .config import ModelArgs
 from .fakequant import fake_quant_fp4_ue8m0
 from .layers import RMSNorm, cos_sin_at, cos_sin_groups, cos_sin_rows, pos_memo, rope_tail
 from . import collective as _coll
+from . import donation_probe as _donation
 from . import indexer_hierarchical as _hier
 from . import indexer_fused as _fused
 from ._gates import _FENCE_MIN_ROWS
@@ -744,6 +745,8 @@ class Indexer(nn.Module):
         k = rope_tail(k, rd, *cos_sin_groups(freqvec, g0, g, self.ratio))
         k = fake_quant_fp4_ue8m0(k, 32)
         cache.index_k[:k.shape[0], g0:g0 + g] = k
+        if _donation.ENABLED:
+            _donation.check("index_k", cache.index_k, g, -1, start_pos)
 
     def _score_candidates(self, q32: mx.array, w32: mx.array, index_k: mx.array,
                           lens: mx.array, cand) -> tuple[mx.array, mx.array]:

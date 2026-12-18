@@ -33,6 +33,7 @@ import os
 import mlx.core as mx
 
 from . import collective as _coll
+from . import donation_probe as _donation
 from . import moe as _moe
 import mlx.nn as nn
 
@@ -268,6 +269,8 @@ class Attention(nn.Module):
                 latents = rope_tail(latents, rd, l_cos, l_sin)
                 latents = fake_quant_fp4_e4m3(latents, 16)
                 lc.comp_kv[:bsz, g0:g0 + g] = latents.astype(lc.dtype)
+                if _donation.ENABLED:
+                    _donation.check("comp_kv", lc.comp_kv, n, getattr(self, "layer_id", -1), start_pos)
 
             if compress_len:
                 # Gather-direct: hand the shared comp_kv to sparse_attn as a
