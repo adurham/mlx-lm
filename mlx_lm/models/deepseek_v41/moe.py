@@ -30,6 +30,7 @@ import os
 import mlx.core as mx
 
 from . import collective as _coll
+from . import donation_probe as _donation
 import mlx.nn as nn
 from mlx_lm.models.switch_layers import SwitchGLU
 
@@ -345,6 +346,9 @@ class MoE(nn.Module):
             w2, i2 = self.gate(xf, None if image_mask is None else image_mask.reshape(-1), None, self.layer_id)
             weights = weights + 0.0 * w2
             indices = indices + 0 * i2
+        _bis = _donation.LAYERS and xf.shape[0] <= 16          # DIAGNOSTIC (DSV41_DONATION_PROBE=layers): forced eval between FFN stages
+        if _bis:
+            _donation.seg("n=%d L%d f1 gate" % (xf.shape[0], self.layer_id), weights, indices)
         if _ROUTE_LOG_ON and xf.shape[0] <= _ROUTE_LOG_MAX_ROWS:
             _ROUTE_LOG.append((self.layer_id, indices, weights))
         abl = _ACTIVE_POLICY.ablate if (_ACTIVE_POLICY is not None and _ACTIVE_POLICY.ablate and xf.shape[0] <= _ROUTE_LOG_MAX_ROWS) else frozenset()
@@ -360,8 +364,12 @@ class MoE(nn.Module):
         # block's exit eval. Naming it here is what makes the per-op share
         # legible in the sync-span profile (design note: the 2026-10-06 MoE
         # re-span -- v4 kept these spans, v41 dropped them).
+        if _bis:
+            _donation.seg("n=%d L%d f2 experts" % (xf.shape[0], self.layer_id), y)
         with span("moe.post_combine"):
             y = mx.sum(y.astype(mx.float32) * weights[..., None], axis=-2)
+        if _bis:
+            _donation.seg("n=%d L%d f3 combine" % (xf.shape[0], self.layer_id), y)
         # Order preserved exactly from the pre-span version: the sharded case
         # adds the shared expert BEFORE the collective; the replicated case
         # collects first, then adds. (Do not "simplify" this -- it is the
@@ -371,12 +379,16 @@ class MoE(nn.Module):
             sh = self.shared_experts(xf).astype(mx.float32)
             if "dup_shared" in abl:
                 sh = sh + 0.0 * self.shared_experts(xf).astype(mx.float32)
+            if _bis:
+                _donation.seg("n=%d L%d f4 shared" % (xf.shape[0], self.layer_id), sh)
             return sh
 
         def _allsum(v):
             r = _all_sum_tail(v, self.group)
             if "dup_moe_allsum" in abl:
                 r = r + 0.0 * _all_sum_tail(v, self.group)
+            if _bis:
+                _donation.seg("n=%d L%d f5 allsum" % (xf.shape[0], self.layer_id), r)
             return r
 
         if self.group is not None and self.shared_sharded:
