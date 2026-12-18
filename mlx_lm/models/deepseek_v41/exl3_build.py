@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import fnmatch
 import json
-import logging
 import os
+import sys
 import time
 from typing import Iterable
 
@@ -551,9 +551,9 @@ class LazyEngramTable(nn.Module):
                 st["age_ms"] += (t_call - getattr(self, "_t_prefetch", t_call)) * 1e3
             if st["calls"] % _ENGRAM_STATS == 0:
                 n = st["calls"]
-                logging.getLogger(__name__).info(
-                    "[ENGRAM] %s calls=%d pend_done=%d pend_wait=%d sync=%d  wait_ms/call=%.2f  prefetch_age_ms/call=%.2f  rows/call=%.1f",
-                    self._w, n, st["pend_done"], st["pend_wait"], st["sync"], st["wait_ms"] / n, st["age_ms"] / max(n - st["sync"], 1), st["rows"] / n)
+                print("[ENGRAM] %s calls=%d pend_done=%d pend_wait=%d sync=%d  wait_ms/call=%.2f  prefetch_age_ms/call=%.2f  rows/call=%.1f" % (
+                    self._w, n, st["pend_done"], st["pend_wait"], st["sync"], st["wait_ms"] / n, st["age_ms"] / max(n - st["sync"], 1), st["rows"] / n),
+                    file=sys.stderr, flush=True)
         w = mx.from_fp8(mx.array(w_np), mx.float32)
         sf = mx.power(mx.array(2.0), mx.array((s_np.astype(np.int32) - 127).astype(np.float32)))
         rows = (w.reshape(len(uniq), -1, 32) * sf[..., None]).reshape(len(uniq), self._dim)
