@@ -55,10 +55,11 @@ def who(tag: str, min_mb: float = 60.0) -> None:
         except Exception:  # noqa: BLE001
             continue
         for k, v in items:
-            if isinstance(v, mx.array) and v.nbytes >= min_mb * 1e6:
+            # cache-shaped arrays only ([1, rows, d] activations / latents): the quantized weights (uint16 trellis, embeddings) would fill the list
+            if isinstance(v, mx.array) and v.nbytes >= min_mb * 1e6 and v.ndim == 3 and v.shape[0] == 1 and v.dtype in (mx.bfloat16, mx.float16, mx.float32):
                 key = id(v)
                 oname, oid = (o[0], id(o[1])) if isinstance(o, tuple) and len(o) == 2 and isinstance(o[0], str) else (type(o).__name__, id(o))
                 seen.setdefault(key, [v, []])[1].append((oname, str(k)[:40], oid))
     print("[DONATION who] %s: %d big arrays (>= %.0f MB) reachable from dicts/lists/tuples" % (tag, len(seen), min_mb), file=sys.stderr, flush=True)
-    for key, (v, holders) in sorted(seen.items(), key=lambda kv: -kv[1][0].nbytes)[:40]:
+    for key, (v, holders) in sorted(seen.items(), key=lambda kv: -kv[1][0].nbytes)[:60]:
         print("[DONATION who]   %7.0f MB %s %s holders=%s" % (v.nbytes / 1e6, tuple(v.shape), str(v.dtype).replace("mlx.core.", ""), holders[:4]), file=sys.stderr, flush=True)
