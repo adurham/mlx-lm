@@ -84,10 +84,6 @@ LONG_THRESHOLD = int(os.environ.get("DSV41_PREFILL_LONG_THRESHOLD", "1000000000"
 FENCE_EVERY = int(os.environ.get("DSV41_FENCE_EVERY", "2"))
 ASYNC_DEPTH = int(os.environ.get("DSV41_PREFILL_DEPTH", "2"))
 CLEAR_EVERY = int(os.environ.get("DSV41_PREFILL_CLEAR", "4"))
-#: DSV41_PREFILL_KEEP_POOL_ROWS=N (default 0 = off): a prefill that feeds at most N rows leaves the allocator pool alone -- no periodic and no final ``mx.clear_cache()``. A short delta turn at
-#: depth then hands the decoder the pool the previous turn's decode filled, instead of an empty one: the first decode round otherwise creates every Metal buffer of the round afresh
-#: (thousands of newBuffer calls, ~0.1-0.8 s over a ~96 ms steady round at 491K; the command-buffer commit log shows the CPU, not the GPU, waiting). Long prefills keep the clears.
-KEEP_POOL_ROWS = int(os.environ.get("DSV41_PREFILL_KEEP_POOL_ROWS", "0"))
 
 
 def plan_step(pos: int, remaining: int, *, chunk: int, long_chunk: int,
@@ -152,8 +148,6 @@ def prefill(model, ids, cache, *, chunk: int | None = None,
     async_depth = ASYNC_DEPTH if async_depth is None else int(async_depth)
     clear_cache_every = (CLEAR_EVERY if clear_cache_every is None
                          else int(clear_cache_every))
-    if KEEP_POOL_ROWS and n <= KEEP_POOL_ROWS:
-        clear_cache_every, final_clear = 0, False
 
     want_taps = return_taps or taps_out is not None
     fence_prev = getattr(model, "_fence_every", None)
