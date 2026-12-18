@@ -223,8 +223,17 @@ print(f"[DSV41] indexer qsplit: DSV41_INDEXER_QSPLIT="
       file=sys.stderr, flush=True)
 
 
+#: DSV41_INDEXER_QSPLIT_DECODE=1: the same query-row split for DECODE / VERIFY forwards (2 <= rows <= DSV41_SPARSE_FENCE_MIN_ROWS). Both TP ranks used to run the
+#: IDENTICAL indexer (project, score the whole pool, top-k, candidate blocks) for every verify row; with the split each rank does ceil(n/2) rows and one small padded
+#: int32 ``all_sum`` per index layer (n x index_topk x 4 B, one UC message) rebuilds the full selection. Every op after the (full-row) projections is row-local and the
+#: fused score kernel computes each row independently of the row count, so the rows are bit-identical to the replicated run (tests/test_dsv41_indexer_decode_split.py).
+_QSPLIT_DECODE = os.environ.get("DSV41_INDEXER_QSPLIT_DECODE", "0") == "1"
+
+
 def query_band(n: int, group: _DistributedGroup | None) -> tuple[int, int] | None:
     """This rank's contiguous query-row band for the indexer split, or ``None``.
+
+    Decode / verify (``DSV41_INDEXER_QSPLIT_DECODE``): ``ceil(n/2)`` rows to rank 0, the rest to rank 1, for 2 <= n <= ``_FENCE_MIN_ROWS`` on a 2-rank group.
 
     ``None`` means replicated -- the byte-identical default, and the only outcome
     unless ``DSV41_INDEXER_QSPLIT`` is on. The band engages only when *all* hold:
@@ -243,6 +252,10 @@ def query_band(n: int, group: _DistributedGroup | None) -> tuple[int, int] | Non
     regime the replicated run would take; decode m=1 / verify m=4 stay replicated,
     value-identical.
     """
+    if _QSPLIT_DECODE and group is not None and group.size() == 2 and 2 <= n <= _FENCE_MIN_ROWS:
+        rows = -(-n // 2)
+        lo = group.rank() * rows
+        return (min(lo, n), min(lo + rows, n))
     if not _QSPLIT or group is None:
         return None
     world = group.size()
@@ -837,7 +850,7 @@ class Indexer(nn.Module):
         # ``n > _FENCE_MIN_ROWS``), so the production path is untouched.
         tile = tiled(bsz, n_full, self.n_heads, nb, align)
         # Fused small-n scoring (DSV41_INDEXER_FUSED_SCORE): no big transient, so no tiled route.
-        fused = (_FUSED_SCORE and band is None and bsz == 1 and n_full <= _FENCE_MIN_ROWS
+        fused = (_FUSED_SCORE and bsz == 1 and n_full <= _FENCE_MIN_ROWS
                  and nb >= _FUSED_MIN_NB and _row_dtype(n_full) == mx.float32
                  and _fused.supported(n, self.n_heads, self.head_dim, index_k.dtype))
         if fused:
@@ -901,10 +914,10 @@ class Indexer(nn.Module):
         # ---- candidate-gather (DSV41_INDEXER_CAND_GATHER), small n only ------
         # ``gather_src``: this layer publishes its selected block ids. A consumer
         # whose forward found ids ranks inside those blocks' key rows only.
-        gather_src = (_CAND_GATHER and self.is_candidate_source and band is None
+        gather_src = (_CAND_GATHER and self.is_candidate_source
                       and bsz == 1 and n_full <= _FENCE_MIN_ROWS
                       and nb >= _CAND_GATHER_MIN_NB and _row_dtype(n_full) == mx.float32)
-        if (_CAND_GATHER and self.uses_candidates and band is None and bsz == 1
+        if (_CAND_GATHER and self.uses_candidates and bsz == 1
                 and n_full <= _FENCE_MIN_ROWS and nb >= _CAND_GATHER_MIN_NB
                 and _row_dtype(n_full) == mx.float32
                 and getattr(shared, "candidate_ids", None) is not None):
