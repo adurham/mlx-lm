@@ -31,6 +31,7 @@ from .config import ModelArgs
 from .engram import Engram, EngramHasher
 from .hyper_connections import hc_mixes, hc_post, hc_pre, make_identity_pre_mix
 from .layers import RMSNorm
+from . import donation_probe as _donation
 from . import moe as _moe
 from .moe import MoE
 from .hc_fused import hc_expand, mixes_and_collapse
@@ -368,6 +369,8 @@ class Model(nn.Module):
             if _DUMMY_LAUNCH and n <= 16:
                 for _ in range(_DUMMY_LAUNCH):
                     h = h + 0
+            if _donation.LAYERS and n <= 16:      # DIAGNOSTIC (DSV41_DONATION_PROBE=layers): forced eval per layer, prints layers that needed a big temporary
+                _donation.seg("n=%d L%d" % (n, layer.layer_id), h, pre_mix)
             if dot_now and layer.layer_id in _DOT_LAYERS:
                 try:
                     mx.export_to_dot("/tmp/dsv41_layer%d_pid%d.dot" % (layer.layer_id, os.getpid()), h, pre_mix)

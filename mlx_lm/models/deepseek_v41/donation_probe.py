@@ -15,6 +15,7 @@ import mlx.core as mx
 
 _MODE = os.environ.get("DSV41_DONATION_PROBE", "0")
 ENABLED = _MODE == "1"
+LAYERS = _MODE == "layers"   # per-layer peak bisect: force-evaluate after every layer and print the layers whose evaluation needed a big temporary
 WHO = _MODE == "who"          # no forced evals: just scan the Python heap for big arrays at decode start / turn end (who holds a second reference to a pool?)
 _THRESH = int(float(os.environ.get("DSV41_DONATION_PROBE_MB", "40")) * 1e6)
 _seq = 0
@@ -63,3 +64,18 @@ def who(tag: str, min_mb: float = 60.0) -> None:
     print("[DONATION who] %s: %d big arrays (>= %.0f MB) reachable from dicts/lists/tuples" % (tag, len(seen), min_mb), file=sys.stderr, flush=True)
     for key, (v, holders) in sorted(seen.items(), key=lambda kv: -kv[1][0].nbytes)[:60]:
         print("[DONATION who]   %7.0f MB %s %s holders=%s" % (v.nbytes / 1e6, tuple(v.shape), str(v.dtype).replace("mlx.core.", ""), holders[:4]), file=sys.stderr, flush=True)
+
+_seg_n = 0
+
+
+def seg(tag: str, *arrs, min_mb: float = 60.0) -> None:
+    """Evaluate ``arrs`` and print how much transient memory that took above the live set beforehand (a big temporary inside this segment of the graph)."""
+    global _seg_n
+    _seg_n += 1
+    base = mx.get_active_memory()
+    mx.reset_peak_memory()
+    mx.eval(*arrs)
+    d_peak = mx.get_peak_memory() - base
+    d_act = mx.get_active_memory() - base
+    if d_peak >= min_mb * 1e6 or abs(d_act) >= min_mb * 1e6:
+        print("[DONATION seg] #%d %s d_peak=%+.0fMB d_active=%+.0fMB" % (_seg_n, tag, d_peak / 1e6, d_act / 1e6), file=sys.stderr, flush=True)
