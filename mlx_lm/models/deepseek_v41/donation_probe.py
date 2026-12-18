@@ -68,10 +68,15 @@ def who(tag: str, min_mb: float = 60.0) -> None:
 _seg_n = 0
 
 
-def seg(tag: str, *arrs, min_mb: float = 60.0) -> None:
+_SEG_MB = float(os.environ.get("DSV41_SEG_MB", "60"))
+
+
+def seg(tag: str, *arrs, min_mb: float = -1.0) -> None:
     """Evaluate ``arrs`` and print how much transient memory that took above the live set beforehand (a big temporary inside this segment of the graph)."""
     global _seg_n
     _seg_n += 1
+    if min_mb < 0:
+        min_mb = _SEG_MB
     base = mx.get_active_memory()
     mx.reset_peak_memory()
     mx.eval(*arrs)
