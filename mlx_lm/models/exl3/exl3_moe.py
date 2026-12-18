@@ -85,6 +85,19 @@ def _mm_fallback_viable(E: int, D: int, H: int) -> bool:
 # gu_tiles (hidden/16) so a group stays inside one projection.
 _A2_TILES = int(os.environ.get("EXL3_MOE_A2_TILES", "1") or 1)
 
+# DEDUP decode (EXL3_MOE_DEDUP=1, default OFF; LOCAL ADDITION). At decode / spec-verify the R rows x k slots of a layer name fewer DISTINCT experts than
+# slots (adjacent rows share ~31% of their experts on real traffic: ~16.7 distinct of 24 at 4 rows x top-6), but A2/B2 decode an expert's trellis once PER
+# SLOT. The dedup kernels elect the first slot holding an expert as its LEADER; the leader decodes each trellis tile ONCE and accumulates it against every
+# row that chose that expert (<= EXL3_MOE_DEDUP_ROWS rows), the other slots return at once. The per-row accumulation order is the stock kernel's, so the
+# outputs are bit-identical; only the decode ALU work (the cost: ~12 integer ops per weight against a load + FMA per row) is shared.
+_MOE_DEDUP = os.environ.get("EXL3_MOE_DEDUP", "0") == "1"
+_DEDUP_NR = max(2, min(8, int(os.environ.get("EXL3_MOE_DEDUP_ROWS", "4") or 4)))
+# Which kernels dedup: "a" = gate+up (default), "b" = down, "ab" = both. MEASURED (Studio, real DSv4.1 geometry D=5120 H=1152, 4 rows x top-6, bit-identical outputs):
+# "a" costs NOTHING on unique experts and saves 6.8% of a layer call at 17.1 distinct experts of 24 slots (the measured routing: ~3 ms/round over 40 layers), 14% at 12.3, 29% at 6;
+# "b" is SLOWER at every overlap (-29% at none, -15% at all-same: the 4 per-row activation buffers raise the threadgroup memory from ~10 KB to ~25 KB and cut occupancy), so it
+# stays an experiment.
+_DEDUP_PARTS = os.environ.get("EXL3_MOE_DEDUP_PARTS", "a")
+
 # Gate activation for stacked experts: Qwen MoE uses SwiGLU (silu*up);
 # Gemma4 routed experts use GeGLU (gelu_approx(gate)*up), matching exllamav3.
 # "silu_clamp" is DeepSeek V4.1 clamped SwiGLU: up two-sided, gate
@@ -516,6 +529,185 @@ def _moe_down2_source(k: int, cb: CodebookMode, act: str = "silu",
 """
 
 
+
+def _dedup_leader_prologue(nr_max: int) -> str:
+    """Leader election shared by the dedup kernels. Defines the scalars ``fs0..fs{n-1}`` (the slots this threadgroup serves, ``fs0 == slot``) and ``nr``;
+    a threadgroup whose expert is already led by an EARLIER slot returns before any barrier (the condition is uniform across the group). Scalars, not an
+    array, so every per-row value stays in registers (a runtime-indexed ``acc[r][..]`` made the first version 3.4x slower than the stock kernel)."""
+    decl = "".join(f"    uint fs{r} = slot;\n" for r in range(nr_max))
+    setters = "".join(f"                {'if' if r == 1 else 'else if'} (nr == {r}u) {{ fs{r} = s2; }}\n" for r in range(1, nr_max))
+    return f"""
+    uint nr = 1u;
+{decl}    for (uint s2 = 0u; s2 < nslots; s2++) {{
+        if (sel[s2] == e) {{
+            if (s2 < slot) {{ return; }}
+            if (s2 > slot && nr < {nr_max}u) {{
+{setters}                nr++;
+            }}
+        }}
+    }}
+"""
+
+
+def _dedup_decode_loop(decode: str, tile_expr: str, n: int, fma_lines: str, reduce_lines: str, tiles: str) -> str:
+    """Hot loop for exactly ``n`` served rows (n static): ``tiles`` out-tiles, each decoding every trellis tile ONCE and accumulating it into ``a0..a{n-1}``."""
+    acc = "".join(f"        float a{r}[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};\n" for r in range(n))
+    return f"""
+    for (uint ot = 0u; ot < {tiles}u; ot++) {{
+        uint tn_src = {tile_expr};
+{acc}        for (uint tk = sg; tk < in_tiles; tk += 4u) {{
+            const device uint* words = trellis + (tk * src_tiles + tn_src) * PACKED_U32;
+            for (uint g = 0u; g < 2u; g++) {{
+                ulong merged = ((ulong)words[ig0_[g]] << 32) | (ulong)words[ig1_[g]];
+                uint s = s3_[g];
+                uint cws[4] = {{uint(merged >> (s + 3u * K_BITS)) & 0xFFFFu,
+                               uint(merged >> (s + 2u * K_BITS)) & 0xFFFFu,
+                               uint(merged >> (s + K_BITS)) & 0xFFFFu,
+                               uint(merged >> s) & 0xFFFFu}};
+                for (uint q = 0u; q < 4u; q++) {{
+                    uint jw = g * 4u + q;
+                    uint cw = cws[q];
+{decode}
+                    uint xi = tk * 16u + (row_[jw] & 15u);
+{fma_lines}                }}
+            }}
+        }}
+{reduce_lines}    }}
+"""
+
+
+_DD_REDUCE = """        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0u; j < 8u; j++) {{
+            tg_w[sg][pos_[j]] = a{r}[j];
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 16u) {{
+            float s = 0.0f;
+            for (uint rr = 0u; rr < 16u; rr++) {{
+                uint p = rr * 16u + tid;
+                s += tg_w[0][p] + tg_w[1][p] + tg_w[2][p] + tg_w[3][p];
+            }}
+            {store}
+        }}
+"""
+
+
+def _moe_gateup2_dedup_source(k: int, cb: CodebookMode, tiles: int = 1, nr_max: int = 4) -> str:
+    """Kernel A2 with decode sharing: the leader slot of an expert decodes each trellis tile once and accumulates it against the activation row of
+    EVERY slot that selected that expert (see ``_MOE_DEDUP``). Raw pre-Hadamard output, one 16-wide out-tile (x ``tiles``) per threadgroup, exactly as
+    ``_moe_gateup2_source``; the per-row accumulate / reduce order is that kernel's, so every slot's output is bit-identical to the stock kernel's.
+    One fully unrolled hot loop per served-row count (1..nr_max), chosen once per threadgroup."""
+    decode = __import__(f"{__package__}.gemv_metal", fromlist=["_decode_expr"])._decode_expr(cb, cw_in="cw")
+    scal = "".join(f"    uint xo{r} = (fs{r} * 2u + is_up) * in_features;\n    uint ob{r} = fs{r} * (2u * gu_tiles * 16u) + t * 16u;\n" for r in range(nr_max))
+    branches = []
+    for n in range(1, nr_max + 1):
+        fma = "".join(f"                    a{r}[jw] = fma(float(xh[xo{r} + xi]), dq_val, a{r}[jw]);\n" for r in range(n))
+        red = "".join(_DD_REDUCE.format(r=r, store=f"(out + ob{r})[ot * 16u + tid] = float(half(s));") for r in range(n))
+        loop = _dedup_decode_loop(decode, "tnsrc0 + ot", n, fma, red, str(tiles))
+        branches.append(f"    {'if' if n == 1 else 'else if'} (nr == {n}u) {{\n{loop}    }}\n")
+    return f"""
+#define PACKED_U32 {k * 256 // 32}
+#define K_BITS {k}
+    uint in_tiles = dims[0];
+    uint gu_tiles = dims[1];          // tiles per gate (== per up)
+    uint src_tiles = dims[2];         // stride of the stacked trellis
+    uint in_features = in_tiles * 16u;
+    uint E_total = dims[3];
+    uint nslots = dims[4];
+    uint groups = 2u * (gu_tiles / {tiles}u);
+    uint blkg = threadgroup_position_in_grid.x;
+    uint slot = blkg / groups;
+    uint t = (blkg % groups) * {tiles}u;
+    uint e = sel[slot];
+{_dedup_leader_prologue(nr_max)}
+    uint is_up = (t >= gu_tiles) ? 1u : 0u;
+    uint tile0 = t - is_up * gu_tiles;
+{_lane_setup()}
+    uint tnsrc0 = (is_up ? (E_total + e) : e) * gu_tiles + tile0;
+{scal}{"".join(branches)}"""
+
+
+def _moe_down2_dedup_source(k: int, cb: CodebookMode, act: str = "silu", hidden: int = 0, nr_max: int = 4) -> str:
+    """Kernel B2 with decode sharing (see ``_moe_gateup2_dedup_source``). The leader finishes gate+up for EACH served row (its own ``ygu`` slice) into that
+    row's ``tg_xh{r}`` (same chunked butterfly / svh / GLU / suh prologue as ``_moe_down2_source``), then runs ONE tile loop that decodes each down trellis
+    tile once and accumulates it against every served row. Threadgroup memory: ``nr_max`` x ``hidden`` floats of pre-rotated activations."""
+    if hidden <= 0:
+        raise ValueError("_moe_down2_dedup_source requires an explicit hidden > 0")
+    if hidden % 256 == 0:
+        ch = 256
+    elif hidden % 128 == 0:
+        ch = 128
+    else:
+        raise ValueError(f"hidden={hidden} must be a multiple of 128 (Hadamard block size)")
+    tg_bytes = 4 * (2 * ch + nr_max * hidden + nr_max * 128 + 4 * 256)
+    if tg_bytes > 32768:
+        raise ValueError(f"dedup B2 needs {tg_bytes} B of threadgroup memory for hidden={hidden}, nr_max={nr_max} (limit 32768 B)")
+    glu = _moe_glu_metal_expr(act)
+    decode = __import__(f"{__package__}.gemv_metal", fromlist=["_decode_expr"])._decode_expr(cb, cw_in="cw")
+    decl = "".join(f"    threadgroup float tg_xh{r}[{hidden}];\n    threadgroup float tg_y{r}[128];\n" for r in range(nr_max))
+    pro = []
+    for r in range(nr_max):
+        pro.append(f"""
+    if (nr > {r}u) {{
+        for (uint c = 0u; c < hidden; c += CH) {{
+            for (uint i = tid; i < CH; i += 128u) {{
+                tg_gc[i] = float(ygu[fs{r} * 2u * hidden + c + i]) * {_HS};
+                tg_uc[i] = float(ygu[fs{r} * 2u * hidden + hidden + c + i]) * {_HS};
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+{_BUTTERFLY.format(n="CH", buf="tg_gc")}
+{_BUTTERFLY.format(n="CH", buf="tg_uc")}
+            for (uint i = tid; i < CH; i += 128u) {{
+                float g = tg_gc[i] * float(gu_svh[e * 2u * hidden + c + i]);
+                float u = tg_uc[i] * float(gu_svh[e * 2u * hidden + hidden + c + i]);
+                {glu}
+                h = float(half(h));   // match the unfused pipeline's fp16 handoff
+                tg_xh{r}[c + i] = h * float(dn_suh[e * in_features + c + i]) * {_HS};
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+{_BUTTERFLY.format(n="in_features", buf=f"tg_xh{r}")}
+    }}
+""")
+    branches = []
+    for n in range(1, nr_max + 1):
+        fma = "".join(f"                    a{r}[jw] = fma(tg_xh{r}[xi], dq_val, a{r}[jw]);\n" for r in range(n))
+        red = "".join(_DD_REDUCE.format(r=r, store=f"tg_y{r}[ot * 16u + tid] = float(half(s));") for r in range(n))
+        loop = _dedup_decode_loop(decode, "dbase + ot", n, fma, red, "8")
+        fin = "".join(f"""
+        {_BUTTERFLY.format(n="128u", buf=f"tg_y{r}")}
+        if (tid < 128u) {{
+            uint col = block * 128u + tid;
+            out[fs{r} * out_features + col] = half(tg_y{r}[tid] * {_HS} * float(dn_svh[e * out_features + col]));
+        }}
+""" for r in range(n))
+        branches.append(f"    {'if' if n == 1 else 'else if'} (nr == {n}u) {{\n{loop}{fin}    }}\n")
+    return f"""
+#define PACKED_U32 {k * 256 // 32}
+#define K_BITS {k}
+    uint in_tiles = dims[0];          // hidden tiles
+    uint out_tiles_e = dims[1];       // out tiles per expert
+    uint src_tiles = dims[2];
+    uint E_total = dims[3];
+    uint nslots = dims[4];
+    uint in_features = in_tiles * 16u;   // hidden
+    uint out_features = out_tiles_e * 16u;
+    uint bpe = out_tiles_e / 8u;
+    uint blkg = threadgroup_position_in_grid.x;
+    uint slot = blkg / bpe;
+    uint block = blkg % bpe;
+    uint e = sel[slot];
+{_dedup_leader_prologue(nr_max)}
+{_lane_setup()}
+    uint hidden = in_features;
+    const uint CH = {ch}u;
+    threadgroup float tg_gc[{ch}];
+    threadgroup float tg_uc[{ch}];
+{decl}{"".join(pro)}
+    uint dbase = e * out_tiles_e + block * 8u;
+{"".join(branches)}"""
+
+
 # --- phase 9 spike: env-gated, bit-identical cross-lane removal
 # (EXL3_XDIRECT, default on). ``simd_shuffle(x_lane, ushort(row_[jw]))``
 # broadcasts lane row_[jw]'s x_lane, which holds x[..., (row_[jw] & 15)] --
@@ -731,6 +923,63 @@ class EXL3SwitchGLU(nn.Module):
             pair = _MOE_KERNELS[key] = (kA, kB)
         return pair
 
+    def _kernels2_dedup(self):
+        key = (self._k, int(self._cb), self._activation, "v3dd", int(self.hidden_dims), _A2_TILES, _DEDUP_NR)
+        pair = _MOE_KERNELS.get(key)
+        if pair is None:
+            act = self._activation
+            kA = mx.fast.metal_kernel(
+                name=f"exl3_moe_gateup2dd_k{self._k}_cb{int(self._cb)}_{act}_h{int(self.hidden_dims)}_t{_A2_TILES}_n{_DEDUP_NR}",
+                input_names=["xh", "trellis", "perm", "sel", "dims"],
+                output_names=["out"],
+                source=_moe_gateup2_dedup_source(self._k, self._cb, tiles=_A2_TILES, nr_max=_DEDUP_NR),
+            )
+            kB = mx.fast.metal_kernel(
+                name=f"exl3_moe_down2dd_k{self._k}_cb{int(self._cb)}_{act}_h{int(self.hidden_dims)}_n{_DEDUP_NR}",
+                input_names=["ygu", "trellis", "perm", "sel", "gu_svh", "dn_suh", "dn_svh", "dims"],
+                output_names=["out"],
+                source=_moe_down2_dedup_source(self._k, self._cb, act, hidden=int(self.hidden_dims), nr_max=_DEDUP_NR),
+            )
+            pair = _MOE_KERNELS[key] = (kA, kB)
+        return pair
+
+    def _decode_fused2_dedup(self, x2d: mx.array, indices: mx.array) -> mx.array:
+        """``_decode_fused2`` with decode sharing across the rows that selected the same expert (``_MOE_DEDUP``): same host-side prep, same
+        outputs bit for bit; only the A2 / B2 kernels differ (leader slot per expert, followers return)."""
+        kA, kB = self._kernels2_dedup()
+        if "a" not in _DEDUP_PARTS or "b" not in _DEDUP_PARTS:             # ablation: mix in the stock kernel for the part that is not deduped
+            sA, sB = self._kernels2()
+            kA = kA if "a" in _DEDUP_PARTS else sA
+            kB = kB if "b" in _DEDUP_PARTS else sB
+        R, kk = int(indices.shape[0]), int(indices.shape[1])
+        E_sel = R * kk
+        D, H = self.input_dims, self.hidden_dims
+        sel = indices.reshape(-1)
+        sel_u = sel.astype(mx.uint32)
+        suh_sel = self._gu_suh[sel].reshape(E_sel * 2, D)
+        x_rep = mx.broadcast_to(x2d[:, None, :], (R, kk * 2, D)).reshape(E_sel * 2, D)
+        xh = _rows_prep()(x_rep, suh_sel)
+        dims = mx.array([D // 16, self._gu_tiles, int(self._gu_trellis.shape[1]), self.num_experts, E_sel], dtype=mx.uint32)
+        ygu = kA(
+            inputs=[xh.reshape(-1), self._gu_trellis.reshape(-1).view(mx.uint32), _fwd_perm_u32(), sel_u, dims],
+            template=[("T", mx.float16)],
+            grid=(E_sel * (2 * self._gu_tiles // _A2_TILES) * _GEM_THREADS, 1, 1),
+            threadgroup=(_GEM_THREADS, 1, 1),
+            output_shapes=[(E_sel * 2 * H,)],
+            output_dtypes=[mx.float16],
+        )[0]
+        dims_b = mx.array([H // 16, self._dn_tiles, int(self._dn_trellis.shape[1]), self.num_experts, E_sel], dtype=mx.uint32)
+        y = kB(
+            inputs=[ygu, self._dn_trellis.reshape(-1).view(mx.uint32), _fwd_perm_u32(), sel_u, self._gu_svh.reshape(-1),
+                    self._dn_suh.reshape(-1), self._dn_svh.reshape(-1), dims_b],
+            template=[("T", mx.float16)],
+            grid=(E_sel * (self._dn_tiles // 8) * _GEM_THREADS, 1, 1),
+            threadgroup=(_GEM_THREADS, 1, 1),
+            output_shapes=[(E_sel * D,)],
+            output_dtypes=[mx.float16],
+        )[0]
+        return y.reshape(R, kk, D)
+
     def _decode_fused2(self, x2d: mx.array, indices: mx.array) -> mx.array:
         """A2 (one tile/threadgroup, raw output) + B2 (finish in prologue):
         same 3 dispatches as v1, ~16x the gate+up grid parallelism.
@@ -739,6 +988,8 @@ class EXL3SwitchGLU(nn.Module):
         slots are (row, expert) pairs, so an 8-row spec verify is 72 slots
         (4.6k A2 threadgroups), decode-class cost instead of the _prefill
         sort/table machinery."""
+        if _MOE_DEDUP and 2 <= int(indices.shape[0]) <= _DEDUP_NR:
+            return self._decode_fused2_dedup(x2d, indices)
         kA, kB = self._kernels2()
         R, kk = int(indices.shape[0]), int(indices.shape[1])
         E_sel = R * kk
