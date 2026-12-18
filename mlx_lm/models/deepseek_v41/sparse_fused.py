@@ -53,6 +53,21 @@ def supported(q: mx.array, kv: mx.array, kv2: mx.array | None, idx: mx.array) ->
     return idx.dtype in (mx.int32, mx.int64, mx.uint32) and tuple(idx.shape[:2]) == (1, m)
 
 
+_NOTED: set = set()
+
+
+def note_unsupported(q: mx.array, kv: mx.array, kv2: mx.array | None, idx: mx.array) -> None:
+    """One stderr line per distinct (dtypes, shapes) the fused path rejects, so a silent fall-back to the reference path is visible (runner stderr is surfaced; stdlib logging is not)."""
+    import sys
+    key = (str(q.dtype), tuple(q.shape), str(kv.dtype), tuple(kv.shape), None if kv2 is None else (str(kv2.dtype), tuple(kv2.shape)), str(idx.dtype), tuple(idx.shape))
+    if key in _NOTED:
+        return
+    _NOTED.add(key)
+    print("[DSV41] sparse_fused: UNSUPPORTED (reference path used): q=%s%s kv=%s%s kv2=%s idx=%s%s metal=%s" % (
+        q.dtype, tuple(q.shape), kv.dtype, tuple(kv.shape), None if kv2 is None else "%s%s" % (kv2.dtype, tuple(kv2.shape)), idx.dtype, tuple(idx.shape), available()),
+        file=sys.stderr, flush=True)
+
+
 def _logits_source(m: int, h: int, k: int) -> str:
     return f"""
     constexpr uint M = {m};

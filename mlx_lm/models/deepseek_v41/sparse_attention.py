@@ -425,9 +425,11 @@ def sparse_attn(q: mx.array, kv: mx.array, attn_sink: mx.array, topk_idxs: mx.ar
             kv2 = kv2.astype(wdtype)
         assert split is not None and 0 <= split <= kv.shape[1], (split, kv.shape)
         split_i = int(split)
-    if _FUSED_DECODE and m <= _FENCE_MIN_ROWS and _fused.supported(q, kv, kv2, topk_idxs):
-        return _fused.fused_decode(q, kv, attn_sink, topk_idxs, softmax_scale, kv2=kv2,
-                                   split=split_i if kv2 is not None else None)
+    if _FUSED_DECODE and m <= _FENCE_MIN_ROWS:
+        if _fused.supported(q, kv, kv2, topk_idxs):
+            return _fused.fused_decode(q, kv, attn_sink, topk_idxs, softmax_scale, kv2=kv2,
+                                       split=split_i if kv2 is not None else None)
+        _fused.note_unsupported(q, kv, kv2, topk_idxs)
     qt, kt = plan_tiles(h, d, kdim, chunk, wdtype)
     # The fence bounds prefill memory (many query tiles live at once). A decode
     # or verify call (m <= _FENCE_MIN_ROWS, one small tile) has nothing to bound,
