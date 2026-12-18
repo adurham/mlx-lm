@@ -41,6 +41,8 @@ Run (mlx-lm worktree root):
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import pytest
 
@@ -426,3 +428,118 @@ def test_restored_subset_hashes_the_engram_live_prefix():
     _ring, _lat, eng, _comb = spec._restored_subset(cache, empty, 10, 10)
     assert eng == spec._digest(cache.engram_ids[:, :10])
     assert eng != spec._digest(cache.engram_ids)        # only the live prefix
+
+
+# --------------------------------------------------------------------------
+# DSV41_SNAP_ZERO_LATENTS: the latent snapshot that does not pin the pool.
+#
+# The default snapshot of the rows a verify writes into comp_kv / index_k is a LAZY
+# node over the pre-verify pool buffer. Held across the verify, it stops MLX from
+# donating that buffer to the in-place pool write, so every round copies the whole
+# pool (``capacity`` rows). The zero snapshot holds nothing, and a rollback writes
+# zeros back over the rejected rows (what they held: never written).
+
+@pytest.fixture
+def zero_latents(monkeypatch):
+    """Arm / disarm the gate for one test; always leaves it re-read from the env."""
+    def arm(on: bool) -> None:
+        monkeypatch.setenv(spec._ZERO_LATENTS_ENV, "1" if on else "0")
+        spec._reset_zero_latents_gate()
+    yield arm
+    monkeypatch.undo()
+    spec._reset_zero_latents_gate()
+
+
+def test_zero_latents_gate_defaults_off_and_parses_env(monkeypatch):
+    monkeypatch.delenv(spec._ZERO_LATENTS_ENV, raising=False)
+    spec._reset_zero_latents_gate()
+    assert spec.zero_latents_enabled() is False
+    for raw, want in (("1", True), ("true", True), ("on", True), ("0", False),
+                      ("off", False), ("", False), ("no", False)):
+        monkeypatch.setenv(spec._ZERO_LATENTS_ENV, raw)
+        spec._reset_zero_latents_gate()
+        assert spec.zero_latents_enabled() is want, raw
+    spec._reset_zero_latents_gate()
+
+
+@pytest.mark.parametrize("window", WINDOWS)
+@pytest.mark.parametrize("acc", [0, 1, 2, 3])
+@pytest.mark.parametrize("next_rows", [1, 4])
+def test_zero_latent_snapshot_leaves_the_same_cache_as_the_lazy_one(window, acc, next_rows,
+                                                                    zero_latents):
+    """Same round, gate off vs on: offset, rings, EVERY row of comp_kv / index_k
+    (including the rows above the committed offset), carries and the forward that
+    follows the rollback are bit-identical."""
+    args, x = _args(window), _filler(window)
+    zero_latents(False)
+    cache_a, out_a = _spec_round(args, x, 100, gamma=GAMMA, acc=acc, next_rows=next_rows)
+    zero_latents(True)
+    cache_b, out_b = _spec_round(args, x, 100, gamma=GAMMA, acc=acc, next_rows=next_rows)
+    _assert_identical(_capture(cache_a), _capture(cache_b),
+                      f"W={window} acc={acc} next_rows={next_rows} zero vs lazy")
+    assert np.array_equal(out_a, out_b)
+
+
+@pytest.mark.parametrize("window", WINDOWS)
+def test_zero_latent_snapshot_still_leaves_no_trace(window, zero_latents):
+    """The headline invariant of this file, with the gate ON: two runs that differ
+    only in the rejected rows' content end identical in every cache tensor."""
+    zero_latents(True)
+    args, x = _args(window), _filler(window)
+    cache_a, out_a = _spec_round(args, x, 100, gamma=GAMMA, acc=1, next_rows=4)
+    cache_b, out_b = _spec_round(args, x, 200, gamma=GAMMA, acc=1, next_rows=4)
+    _assert_identical(_capture(cache_a), _capture(cache_b), f"W={window} zero latents")
+    assert np.array_equal(out_a, out_b)
+
+
+def _pool_write_peak_growth(zero: bool) -> tuple[float, int]:
+    """Extra allocator peak caused by one in-place pool write with a snapshot alive
+    (0 if the write allocated nothing, i.e. donated the pool's buffer), and the
+    pool's size, in bytes. Mirrors ``Attention``: snap -> write -> eval."""
+    cap = 524288
+    args = _args(8)
+    cache = ModelCache(args, 1, cap + 64, initial_capacity=cap)
+    lc = cache.layers[0]
+    pos, rows = 1000, GAMMA + 1
+    mx.eval(lc.comp_kv, lc.index_k)
+    spec._reset_zero_latents_gate()
+    sn = spec.snap(cache, pos, rows)
+    g0 = pos // lc.ratio
+    upd = mx.ones((1, rows // lc.ratio, lc.comp_kv.shape[2]), dtype=lc.comp_kv.dtype)
+    mx.eval(upd)
+    mx.synchronize()                    # let completed command buffers release their buffers
+    time.sleep(0.05)                    # (their completion handlers run on a callback thread)
+    mx.clear_cache()
+    base = mx.get_active_memory()
+    mx.reset_peak_memory()              # sets the peak to 0; the next allocation raises it to the active total
+    lc.comp_kv[:1, g0:g0 + upd.shape[1]] = upd          # the verify's in-place pool write
+    mx.eval(lc.comp_kv)
+    growth = max(mx.get_peak_memory() - base, 0)        # 0 when nothing was allocated (the buffer was donated)
+    del sn
+    return growth, lc.comp_kv.nbytes
+
+
+def test_lazy_snapshot_makes_the_pool_write_copy_the_pool_and_zero_does_not(monkeypatch):
+    """The mechanism, measured: with the default snapshot alive the in-place pool
+    write allocates a second pool; with the zero snapshot it donates the buffer."""
+    monkeypatch.setenv(spec._ZERO_LATENTS_ENV, "0")
+    lazy, size = _pool_write_peak_growth(False)
+    monkeypatch.setenv(spec._ZERO_LATENTS_ENV, "1")
+    zero, size2 = _pool_write_peak_growth(True)
+    spec._reset_zero_latents_gate()
+    assert size == size2 and size >= 16 * 2**20, "pool too small for a stable measurement"
+    assert lazy >= 0.9 * size, (
+        f"default snapshot: expected a pool-sized copy ({size} B), peak grew {lazy} B - "
+        "the mechanism this gate fixes is not present in this MLX build")
+    assert zero <= 0.25 * size, (
+        f"zero snapshot: the pool write still grew the peak by {zero} B of a {size} B pool")
+
+
+def test_cache_initial_capacity_env_is_parsed_defensively(monkeypatch):
+    from mlx_lm.models.deepseek_v41 import cache as cache_mod
+    for raw, want in (("", 65536), ("131072", 131072), ("524288", 524288), ("abc", 65536),
+                      ("0", 65536), ("-5", 65536)):
+        monkeypatch.setenv("DSV41_CACHE_INITIAL_CAPACITY", raw)
+        assert cache_mod._env_int("DSV41_CACHE_INITIAL_CAPACITY", 65536) == want, raw
+    monkeypatch.delenv("DSV41_CACHE_INITIAL_CAPACITY", raising=False)
+    assert cache_mod._env_int("DSV41_CACHE_INITIAL_CAPACITY", 65536) == 65536

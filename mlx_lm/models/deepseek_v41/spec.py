@@ -238,6 +238,51 @@ def snap(cache, start_pos: int, verify_rows: int):
                             ring, latents)
 
 
+# Latent snapshot mode (``DSV41_SNAP_ZERO_LATENTS``, default OFF).
+#
+# The rows a verify forward writes into ``comp_kv`` / ``index_k`` all sit at or above
+# ``compress_len = start_pos // ratio``: they are not readable yet, and what they held
+# before the verify is "never written" (a fresh buffer and ``grow_latent`` zero-fill;
+# a rollback puts them back to that). ``_latent_save`` therefore only has to remember
+# THAT, not the bytes.
+#
+# The default path remembers the bytes with ``mx.array(pool[:, g0:g1])``, and that node
+# is LAZY: it is never evaluated on the no-rejection path, and until it is dropped (the
+# round's ``snapshot`` goes at the next round) it holds the PRE-verify pool buffer. A
+# buffer with a second owner cannot be donated, so the verify's in-place pool write
+# (``lc.comp_kv[:bsz, g0:g0+g] = latents``) makes MLX copy the WHOLE pool (``capacity``
+# rows, not the filled part: 512 MiB per ratio-1 layer at capacity 524,288, plus a
+# quarter of that for ``index_k``) and keep the old buffer alive until the snapshot
+# goes. One pool-sized copy per layer per round, and the pools double at 262,144 tokens.
+# (``depth/donation_bench.py`` reproduces it in isolation: with a lazy snapshot the
+# write costs 3-6 ms and one extra pool of peak memory per layer; evaluating the
+# snapshot before the write, or taking none, costs 0.4 ms and no extra memory.)
+#
+# With the gate ON the saved rows are zeros of the right shape: no reference to the
+# pool survives ``snap``, the pool write donates, and the rollback writes zeros back
+# over the rejected rows -- identical to the saved bytes whenever the rows were never
+# written (every decode from a fresh or grown cache), and unobservable otherwise (the
+# rows are above ``compress_len``, rewritten before they can be read).
+_ZERO_LATENTS_ENV = "DSV41_SNAP_ZERO_LATENTS"
+_ZERO_LATENTS: bool | None = None
+
+
+def zero_latents_enabled() -> bool:
+    """True when the rollback restores rejected latent rows to zeros instead of to a
+    lazy view of the pre-verify pool (default: off)."""
+    global _ZERO_LATENTS
+    if _ZERO_LATENTS is None:
+        raw = os.environ.get(_ZERO_LATENTS_ENV, "0").strip().lower()
+        _ZERO_LATENTS = raw not in ("", "0", "false", "off", "no")
+    return _ZERO_LATENTS
+
+
+def _reset_zero_latents_gate() -> None:
+    """Test hook: forget the cached gate so the env var can be flipped."""
+    global _ZERO_LATENTS
+    _ZERO_LATENTS = None
+
+
 def _latent_save(lc, start_pos: int, end_pos: int):
     """The ``comp_kv`` / ``index_k`` rows a forward over ``[start_pos, end_pos)``
     writes: groups ``[start_pos // ratio, end_pos // ratio)`` (``Compressor``
@@ -248,6 +293,14 @@ def _latent_save(lc, start_pos: int, end_pos: int):
     g0, g1 = start_pos // lc.ratio, end_pos // lc.ratio
     if g1 <= g0:
         return None
+    if zero_latents_enabled():
+        rows = []
+        for name in ("comp_kv", "index_k"):
+            pool = getattr(lc, name, None)
+            if pool is not None:
+                rows.append((name, mx.zeros((pool.shape[0], g1 - g0, pool.shape[2]),
+                                            dtype=pool.dtype)))
+        return g0, rows
     rows = [(name, mx.array(getattr(lc, name)[:, g0:g1]))
             for name in ("comp_kv", "index_k")
             if getattr(lc, name, None) is not None]

@@ -35,6 +35,8 @@ preallocated to the cap, so an idle session does not cost the full cap up front.
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import mlx.core as mx
 
@@ -43,9 +45,22 @@ from .config import ModelArgs
 
 NEG_INF = float("-inf")
 
+
+def _env_int(name: str, default: int) -> int:
+    """A positive integer from the environment, ``default`` when unset or invalid."""
+    try:
+        v = int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+    return v if v > 0 else default
+
+
 #: Rows a fresh ``ModelCache`` allocates before it has to grow. Small enough that
 #: an idle session costs little, large enough that ordinary turns never grow.
-DEFAULT_INITIAL_CAPACITY = 65536
+#: ``DSV41_CACHE_INITIAL_CAPACITY`` overrides it (a measurement knob: it lets a
+#: SHORT context run with the pools at the size a long one would have, so the
+#: cost of the pool size can be told apart from the cost of the context).
+DEFAULT_INITIAL_CAPACITY = _env_int("DSV41_CACHE_INITIAL_CAPACITY", 65536)
 
 
 class CapacityError(RuntimeError):
