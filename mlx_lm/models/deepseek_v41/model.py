@@ -46,6 +46,11 @@ _HC_FUSED = os.environ.get("DSV41_HC_FUSED", "1") == "1"
 _ASYNC_EVAL = os.environ.get("DSV41_ASYNC_EVAL", "1") == "1"
 #: DSV41_ENGRAM_CHAIN=0 restores the old shape (every engram table prefetched at the top of a decode forward).
 _ENGRAM_CHAIN = os.environ.get("DSV41_ENGRAM_CHAIN", "1") == "1"
+#: EXO_DSV41_DOT_LAYER_AT=N (diagnostic, default off): on the Nth decode / verify forward (<= 16 rows) write the lazy graph of the layers in EXO_DSV41_DOT_LAYERS (default
+#: 0,1,2,3,5,20,24,42) to /tmp/dsv41_layer<L>_pid<PID>.dot just before each is submitted -- an exact per-layer kernel-launch inventory (mx.export_to_dot).
+_DOT_LAYER_AT = int(os.environ.get("EXO_DSV41_DOT_LAYER_AT", "0") or 0)
+_DOT_LAYERS = {int(x) for x in os.environ.get("EXO_DSV41_DOT_LAYERS", "0,1,2,3,5,20,24,42").split(",") if x.strip()}
+_DOT_FWD = [0]
 #: DSV41_ENGRAM_DEFER=0 restores the old order (host read of the verify ids, hashing and prefetch BEFORE layer 0 is built).
 _ENGRAM_DEFER = os.environ.get("DSV41_ENGRAM_DEFER", "1") == "1"
 
@@ -278,6 +283,10 @@ class Model(nn.Module):
         """
         start_pos = cache.offset
         b, n = input_ids.shape
+        dot_now = False
+        if _DOT_LAYER_AT and n <= 16:
+            _DOT_FWD[0] += 1
+            dot_now = _DOT_FWD[0] == _DOT_LAYER_AT
 
         # Image-span rows of THIS forward (reference Transformer.forward:
         # image_mask = token_types >= 0). ``vl_mask`` is installed by the caller
@@ -353,6 +362,11 @@ class Model(nn.Module):
                 h, pre_mix = layer(h, pre_mix, start_pos, cache, shared_use)
             else:
                 h, pre_mix = layer(h, pre_mix, start_pos, cache, shared)
+            if dot_now and layer.layer_id in _DOT_LAYERS:
+                try:
+                    mx.export_to_dot("/tmp/dsv41_layer%d_pid%d.dot" % (layer.layer_id, os.getpid()), h, pre_mix)
+                except Exception:
+                    pass
             if _ASYNC_EVAL:
                 mx.async_eval(h, pre_mix)
             if fence and layer.layer_id % fence == fence - 1:
