@@ -451,6 +451,28 @@ class ShardedHead(nn.Module):
 #: DSV41_ENGRAM_STATS=N: every N lookups per table log how long the model WAITED for the row read (``wait_ms``: >0 means the SSD / pool read was not finished when the layer
 #: needed it, and the GPU pipeline stalls for that long) and how old the prefetch was. 0 = off.
 _ENGRAM_STATS = int(os.environ.get("DSV41_ENGRAM_STATS", "0") or 0)
+#: DSV41_ENGRAM_AB=5000,200,50 (profiling): python thread switch interval arms in microseconds, rotated every 8 decode forwards (ABAB blocks inside one run), stats kept
+#: per arm. The engram reads run on pool threads that need the GIL after every pread while the main thread is busy building the graph; a long switch interval makes them wait.
+_ENGRAM_AB = [int(x) for x in os.environ.get("DSV41_ENGRAM_AB", "").split(",") if x.strip()]
+#: DSV41_SWITCH_US=N: set the interpreter switch interval to N microseconds for the whole process (default Python: 5000).
+_SWITCH_US = int(os.environ.get("DSV41_SWITCH_US", "0") or 0)
+if _SWITCH_US > 0:
+    sys.setswitchinterval(_SWITCH_US * 1e-6)
+_AB: dict = {"n": 0, "arm": 0, "leader": None}
+
+
+def _ab_tick(leader_name: str) -> None:
+    """Advance the A/B arm once per decode forward (the first table to prefetch is the leader)."""
+    if _AB["leader"] is None:
+        _AB["leader"] = leader_name
+    if leader_name != _AB["leader"]:
+        return
+    n = _AB["n"]
+    _AB["n"] = n + 1
+    arm = (n // 8) % len(_ENGRAM_AB)
+    if n == 0 or arm != _AB["arm"]:
+        sys.setswitchinterval(_ENGRAM_AB[arm] * 1e-6)
+    _AB["arm"] = arm
 _SHARD_SHARED = os.environ.get("DSV41_TP_SHARED", "1") == "1"
 _SHARD_ATTN = os.environ.get("DSV41_TP_ATTN", "1") == "1"
 _DRAFT_SHARD = os.environ.get("DSV41_DRAFT_SHARD", "1") == "1"
@@ -519,11 +541,19 @@ class LazyEngramTable(nn.Module):
         sc = np.frombuffer(bytes(sb), np.uint8).reshape(n, ws)
         return w, sc
 
+    def _timed_read(self, uniq: np.ndarray):
+        r = self._read(uniq)
+        self._t_done = time.perf_counter()
+        return r
+
     def prefetch(self, indices) -> None:
         idx = np.asarray(indices, dtype=np.int64)
         uniq = np.unique(idx.reshape(-1))
-        self._pending = (idx.tobytes(), uniq, _engram_pool().submit(self._read, uniq))
+        if _ENGRAM_AB and idx.shape[1] <= 16:
+            _ab_tick(self._w)
+        self._arm = _AB["arm"] if (_ENGRAM_AB and idx.shape[1] <= 16) else -1
         self._t_prefetch = time.perf_counter()
+        self._pending = (idx.tobytes(), uniq, _engram_pool().submit(self._timed_read, uniq))
 
     def __call__(self, indices) -> mx.array:
         idx = np.asarray(indices, dtype=np.int64)
@@ -541,19 +571,31 @@ class LazyEngramTable(nn.Module):
             uniq = np.unique(flat)
             w_np, s_np = self._read(uniq)
             kind = "sync"
-        if _ENGRAM_STATS:
-            st = self.__dict__.setdefault("_stats", {"calls": 0, "pend_done": 0, "pend_wait": 0, "sync": 0, "wait_ms": 0.0, "age_ms": 0.0, "rows": 0})
+        if _ENGRAM_STATS and idx.shape[1] <= 16:
+            arm = getattr(self, "_arm", -1)
+            sts = self.__dict__.setdefault("_stats", {})
+            st = sts.setdefault(arm, {"calls": 0, "pend_done": 0, "pend_wait": 0, "sync": 0, "wait_ms": 0.0, "age_ms": 0.0, "read_ms": 0.0, "rows": 0, "hit": 0})
             st["calls"] += 1
             st[kind] += 1
             st["wait_ms"] += (time.perf_counter() - t_call) * 1e3
             st["rows"] += len(uniq)
+            seen = self.__dict__.setdefault("_seen", set())
+            ul = uniq.tolist()
+            st["hit"] += sum(1 for r in ul if r in seen)
+            seen.update(ul)
             if kind != "sync":
-                st["age_ms"] += (t_call - getattr(self, "_t_prefetch", t_call)) * 1e3
-            if st["calls"] % _ENGRAM_STATS == 0:
-                n = st["calls"]
-                print("[ENGRAM] %s calls=%d pend_done=%d pend_wait=%d sync=%d  wait_ms/call=%.2f  prefetch_age_ms/call=%.2f  rows/call=%.1f" % (
-                    self._w, n, st["pend_done"], st["pend_wait"], st["sync"], st["wait_ms"] / n, st["age_ms"] / max(n - st["sync"], 1), st["rows"] / n),
-                    file=sys.stderr, flush=True)
+                st["age_ms"] += (t_call - self._t_prefetch) * 1e3
+                st["read_ms"] += (self._t_done - self._t_prefetch) * 1e3
+            nd = self.__dict__.get("_n_dec", 0) + 1
+            self._n_dec = nd
+            if nd % _ENGRAM_STATS == 0:
+                for a, s in sorted(sts.items()):
+                    n = s["calls"]
+                    k = max(n - s["sync"], 1)
+                    print("[ENGRAM] %s arm=%s calls=%d done=%d wait=%d sync=%d  wait_ms=%.2f age_ms=%.2f read_ms=%.2f rows=%.1f hit=%.1f%%" % (
+                        self._w, ("%dus" % _ENGRAM_AB[a]) if a >= 0 and _ENGRAM_AB else "-", n, s["pend_done"], s["pend_wait"], s["sync"],
+                        s["wait_ms"] / n, s["age_ms"] / k, s["read_ms"] / k, s["rows"] / n, 100.0 * s["hit"] / max(s["rows"], 1)),
+                        file=sys.stderr, flush=True)
         w = mx.from_fp8(mx.array(w_np), mx.float32)
         sf = mx.power(mx.array(2.0), mx.array((s_np.astype(np.int32) - 127).astype(np.float32)))
         rows = (w.reshape(len(uniq), -1, 32) * sf[..., None]).reshape(len(uniq), self._dim)
