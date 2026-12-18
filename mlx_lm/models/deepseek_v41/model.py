@@ -345,6 +345,8 @@ class Model(nn.Module):
                 h_in = h
                 h = layer.engram(h, hashes[:, :, layer.engram.layer_hash_index],
                                  engram_mask)
+                if _donation.LAYERS and n <= 16:      # DIAGNOSTIC: is the big temporary inside the engram call or in the rest of the layer?
+                    _donation.seg("n=%d L%d engram" % (n, layer.layer_id), h)
                 if chain_next:
                     nxt = chain_next.get(id(getattr(layer.engram, "embed", None)))
                     if nxt is not None:
