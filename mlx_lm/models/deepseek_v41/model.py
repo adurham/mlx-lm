@@ -46,6 +46,8 @@ _HC_FUSED = os.environ.get("DSV41_HC_FUSED", "1") == "1"
 _ASYNC_EVAL = os.environ.get("DSV41_ASYNC_EVAL", "1") == "1"
 #: DSV41_ENGRAM_CHAIN=0 restores the old shape (every engram table prefetched at the top of a decode forward).
 _ENGRAM_CHAIN = os.environ.get("DSV41_ENGRAM_CHAIN", "1") == "1"
+#: DSV41_ENGRAM_DEFER=0 restores the old order (host read of the verify ids, hashing and prefetch BEFORE layer 0 is built).
+_ENGRAM_DEFER = os.environ.get("DSV41_ENGRAM_DEFER", "1") == "1"
 
 
 def engram_prefetch_plan(layers, hashes, n: int, chain_enabled: bool):
@@ -248,6 +250,21 @@ class Model(nn.Module):
                                  return_taps=return_taps, argmax=argmax,
                                  logprobs=logprobs)
 
+    def _engram_hashes(self, input_ids, start_pos: int, cache, img, n: int):
+        """Host side of the engram lookup: n-gram hash ids for these rows (reads the ids back from the device), and the row-read prefetches.
+        Returns ``(hashes, chain_next)`` (see ``engram_prefetch_plan``)."""
+        ids_np = np.array(input_ids, dtype=np.int64)
+        hashes = self.engram_hasher(ids_np, start_pos, cache.engram_ids,
+                                    None if img is None else ~img)
+        chain_next = {}
+        if getattr(self, "_host_engram", False):
+            issue_now, chain_next = engram_prefetch_plan(self.layers, hashes, n, _ENGRAM_CHAIN)
+            for emb, hh in issue_now:
+                emb.prefetch(hh)
+        else:
+            hashes = mx.array(hashes)                # [b, n, n_engram_layers, cols]
+        return hashes, chain_next
+
     def _forward(self, input_ids: mx.array, cache: ModelCache,
                  last_logit_only: bool = False, return_taps: bool = False,
                  argmax: bool = False, logprobs: int = 0):
@@ -271,16 +288,16 @@ class Model(nn.Module):
 
         hashes = None
         chain_next = {}
+        defer_hash = False
         if self.engram_hasher is not None:
-            ids_np = np.array(input_ids, dtype=np.int64)
-            hashes = self.engram_hasher(ids_np, start_pos, cache.engram_ids,
-                                        None if img is None else ~img)
-            if getattr(self, "_host_engram", False):
-                issue_now, chain_next = engram_prefetch_plan(self.layers, hashes, n, _ENGRAM_CHAIN)
-                for emb, hh in issue_now:
-                    emb.prefetch(hh)
+            if _ENGRAM_DEFER and getattr(self, "_host_engram", False) and n <= 16:
+                # Decode / verify: the ids are the draft head's lazy output, and reading them on the host blocks until the draft has run -- with nothing queued behind it,
+                # the host then hashes, prefetches and builds layer 0 while the GPU idles. Start the draft now and do the host read at the FIRST ENGRAM LAYER: the layers
+                # before it are built and queued behind the draft while the GPU is still busy. Same ops, same values.
+                mx.async_eval(input_ids)
+                defer_hash = True
             else:
-                hashes = mx.array(hashes)            # [b, n, n_engram_layers, cols]
+                hashes, chain_next = self._engram_hashes(input_ids, start_pos, cache, img, n)
         elif self.args.engram_layer_ids:
             raise RuntimeError(
                 "model has engram layers but no token map — call "
@@ -309,6 +326,8 @@ class Model(nn.Module):
         # never resolves or calls it.
         hook = getattr(self, "_fence_hook", None) if fence else None
         for layer in self.layers:
+            if defer_hash and layer.engram is not None and hashes is None:
+                hashes, chain_next = self._engram_hashes(input_ids, start_pos, cache, img, n)
             if layer.engram is not None and not (_moe._ACTIVE_POLICY is not None and "engram" in _moe._ACTIVE_POLICY.ablate and n <= 16):   # abl=engram: PROFILING ONLY
                 h_in = h
                 h = layer.engram(h, hashes[:, :, layer.engram.layer_hash_index],
