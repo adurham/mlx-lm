@@ -31,6 +31,7 @@ from .config import ModelArgs
 from .engram import Engram, EngramHasher
 from .hyper_connections import hc_mixes, hc_post, hc_pre, make_identity_pre_mix
 from .layers import RMSNorm
+from . import moe as _moe
 from .moe import MoE
 from .hc_fused import hc_expand, mixes_and_collapse
 from ...profiler import span
@@ -93,6 +94,7 @@ class Block(nn.Module):
 
         self.attn = Attention(layer_id, args)
         self.ffn = MoE(args)
+        self.ffn.layer_id = layer_id
         self.attn_norm = RMSNorm(args.dim, args.norm_eps)
         self.ffn_norm = RMSNorm(args.dim, args.norm_eps)
 
@@ -200,7 +202,7 @@ class Model(nn.Module):
         # after 2 calls each.
         from . import collective as _coll
         key = ("body", int(input_ids.shape[1]), bool(last_logit_only),
-               bool(return_taps), bool(argmax), int(logprobs))
+               bool(return_taps), bool(argmax), int(logprobs), _moe.policy_key())
         # Multi-row forwards (prefill chunks) always host-sync their
         # collectives: each chunk runs ~0.1 s/layer, so a rank that falls a few
         # layers behind leaves its peer's command buffer waiting past the Metal

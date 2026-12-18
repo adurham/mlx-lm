@@ -23,6 +23,7 @@ replace the reference's per-expert Python loop.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 
@@ -51,6 +52,130 @@ logger = logging.getLogger(__name__)
 _MOE_ALLSUM_BF16 = os.environ.get("DSV41_MOE_ALLSUM_BF16", "1") == "1"
 logger.info("[DSV41] moe.all_sum payload: %s",
             "bf16 (halved)" if _MOE_ALLSUM_BF16 else "fp32 (exact)")
+
+
+# ---------------------------------------------------------------------------
+# Verify-row routing control and routing telemetry (default OFF, both).
+#
+# DSV41_ROUTE_LOG=1   record (layer, expert ids, weights) of every body-MoE call of <= 16 rows
+#                     (decode / verify) for the engine's routing statistics. The arrays are the
+#                     gate's own lazy outputs: reading them after the round's eval costs a host copy,
+#                     no extra GPU work and no sync inside the forward.
+# DSV41_VERIFY_CUT    a RoutePolicy spec (see RoutePolicy.parse) applied only inside ``route_scope``,
+#                     which the engine enters around the speculative VERIFY forward. Prefill, the
+#                     DSpark draft head (its own gate) and every forward outside the scope keep the
+#                     full top-k routing. The engine reads this env and passes the parsed policy to
+#                     ``route_scope``; this module never enters a scope by itself.
+# ---------------------------------------------------------------------------
+_ROUTE_LOG_ON = os.environ.get("DSV41_ROUTE_LOG", "0") == "1"
+_ROUTE_LOG: list = []
+_ROUTE_LOG_MAX_ROWS = 16
+
+
+def route_log_enabled() -> bool:
+    return _ROUTE_LOG_ON
+
+
+def route_log_drain() -> list:
+    """Return and clear the recorded ``(layer_id, indices [T, k], weights [T, k])`` calls."""
+    out = list(_ROUTE_LOG)
+    _ROUTE_LOG.clear()
+    return out
+
+
+class RoutePolicy:
+    """Which of the gate's top-k experts each ROW of a forward keeps.
+
+    spec grammar -- comma separated tokens::
+
+        k=4                 every row keeps its 4 heaviest experts (uniform -> the expert call
+                            really gets [rows, 4] slots, the saving is real)
+        rows=6/4/3/3        row i keeps ``rows[min(i, len-1)]`` experts (a taper); non-uniform ->
+                            MASK mode: dropped slots keep their ids but get weight 0 (numerically
+                            identical to dropping them, no compute saved -- diagnostics)
+        norenorm            keep the original sum-over-all-k normalisation (the dropped weight mass
+                            is lost) instead of renormalising over the kept experts
+        bias                rank the experts by the gate's biased score instead of by weight
+        mask                force MASK mode for a uniform k (shadow / equivalence checks)
+        nocut=0-3/38-39     layers that keep their full routing (layer ids, ranges with ``-``)
+
+    ``id`` is the canonical spec (also the warm-up key of the forward).
+    """
+
+    __slots__ = ("rows", "renorm", "by_bias", "force_mask", "nocut", "id")
+
+    def __init__(self, rows, renorm=True, by_bias=False, force_mask=False, nocut=()):
+        self.rows = tuple(int(r) for r in rows)
+        self.renorm = bool(renorm)
+        self.by_bias = bool(by_bias)
+        self.force_mask = bool(force_mask)
+        self.nocut = frozenset(int(i) for i in nocut)
+        parts = (["rows=" + "/".join(str(r) for r in self.rows)] if len(set(self.rows)) > 1 or len(self.rows) > 1
+                 else [f"k={self.rows[0]}"])
+        if not self.renorm:
+            parts.append("norenorm")
+        if self.by_bias:
+            parts.append("bias")
+        if self.force_mask:
+            parts.append("mask")
+        if self.nocut:
+            parts.append("nocut=" + "/".join(str(i) for i in sorted(self.nocut)))
+        self.id = ",".join(parts)
+
+    @staticmethod
+    def parse(spec: str) -> "RoutePolicy":
+        rows, renorm, by_bias, force_mask, nocut = None, True, False, False, []
+        for tok in (t.strip() for t in spec.split(",")):
+            if not tok:
+                continue
+            if tok.startswith("k="):
+                rows = [int(tok[2:])]
+            elif tok.startswith("rows="):
+                rows = [int(x) for x in tok[5:].split("/")]
+            elif tok == "norenorm":
+                renorm = False
+            elif tok == "bias":
+                by_bias = True
+            elif tok == "mask":
+                force_mask = True
+            elif tok.startswith("nocut="):
+                for r in tok[6:].split("/"):
+                    lo, _, hi = r.partition("-")
+                    nocut.extend(range(int(lo), int(hi or lo) + 1))
+            else:
+                raise ValueError(f"RoutePolicy: unknown token {tok!r} in {spec!r}")
+        if not rows or min(rows) < 1:
+            raise ValueError(f"RoutePolicy: no usable k in {spec!r}")
+        return RoutePolicy(rows, renorm, by_bias, force_mask, nocut)
+
+    def applies(self, layer_id: int, topk: int) -> bool:
+        return layer_id not in self.nocut and min(self.rows) < topk
+
+    def uniform(self) -> bool:
+        return len(set(self.rows)) == 1 and not self.force_mask
+
+    def row_k(self, n_rows: int, topk: int) -> list:
+        return [min(self.rows[min(i, len(self.rows) - 1)], topk) for i in range(n_rows)]
+
+
+_ACTIVE_POLICY: "RoutePolicy | None" = None
+
+
+@contextlib.contextmanager
+def route_scope(policy: "RoutePolicy | None"):
+    """Apply ``policy`` to every body-MoE call made inside the block (None = no-op)."""
+    global _ACTIVE_POLICY
+    prev = _ACTIVE_POLICY
+    _ACTIVE_POLICY = policy
+    try:
+        yield
+    finally:
+        _ACTIVE_POLICY = prev
+
+
+def policy_key():
+    """Identity of the active policy, for the forward's warm-up key (None when off)."""
+    return None if _ACTIVE_POLICY is None else _ACTIVE_POLICY.id
 
 
 def _all_sum_tail(y: mx.array, group: mx.distributed.Group | None) -> mx.array:
@@ -101,9 +226,11 @@ class Gate(nn.Module):
         self.bias = mx.zeros((n_experts,), dtype=mx.float32)
         self.bias_vl = mx.zeros((n_experts,), dtype=mx.float32)
 
-    def __call__(self, x: mx.array, image_mask: mx.array | None = None):
+    def __call__(self, x: mx.array, image_mask: mx.array | None = None,
+                 policy: "RoutePolicy | None" = None, layer_id: int = -1):
         """x [tokens, dim]; image_mask [tokens] bool, True inside image spans
-        (selects ``bias_vl``, reference ``Gate.forward``)."""
+        (selects ``bias_vl``, reference ``Gate.forward``). ``policy`` (body gate only,
+        see ``RoutePolicy``) reduces the experts each row keeps."""
         scores = (x.astype(mx.float32) @ self.weight.astype(mx.float32).T) / self.gate_temp
         if self.score_func == "softmax":
             scores = mx.softmax(scores, axis=-1)
@@ -119,10 +246,36 @@ class Gate(nn.Module):
         biased = scores + bias
         indices = mx.argpartition(-biased, self.topk - 1, axis=-1)[..., :self.topk]
         weights = mx.take_along_axis(scores, indices, axis=-1)
+        if policy is not None and policy.applies(layer_id, self.topk) and self.norm_topk_prob and self.topk > 1:
+            return self._cut(policy, weights, indices, biased)
         if self.norm_topk_prob and self.topk > 1:
             weights = weights / (mx.sum(weights, axis=-1, keepdims=True) + 1e-20)
         weights = weights * self.route_scale
         return weights, indices
+
+    def _cut(self, policy: "RoutePolicy", raw: mx.array, indices: mx.array, biased: mx.array):
+        """Reduced routing. ``raw`` [T, topk] are the selected experts' unnormalised scores.
+
+        The ranking key is the weight (the expert's actual contribution) unless ``policy.by_bias``.
+        Uniform k: select columns (the expert call really gets [T, k] slots). Otherwise MASK mode:
+        same [T, topk] slots, dropped ones get weight 0 -- bit-for-bit what dropping them
+        computes (a zero-weight partial adds exactly 0), without the saving."""
+        T = int(raw.shape[0])
+        total = mx.sum(raw, axis=-1, keepdims=True)
+        key = mx.take_along_axis(biased, indices, axis=-1) if policy.by_bias else raw
+        if policy.uniform():
+            k = min(policy.rows[0], self.topk)
+            order = mx.argpartition(-key, k - 1, axis=-1)[..., :k]
+            idx_k = mx.take_along_axis(indices, order, axis=-1)
+            raw_k = mx.take_along_axis(raw, order, axis=-1)
+            denom = mx.sum(raw_k, axis=-1, keepdims=True) if policy.renorm else total
+            return raw_k / (denom + 1e-20) * self.route_scale, idx_k
+        rank = mx.argsort(mx.argsort(-key, axis=-1), axis=-1)               # 0 = heaviest
+        row_k = mx.array(policy.row_k(T, self.topk), dtype=rank.dtype)[:, None]
+        keep = rank < row_k
+        kept = mx.where(keep, raw, 0.0)
+        denom = mx.sum(kept, axis=-1, keepdims=True) if policy.renorm else total
+        return kept / (denom + 1e-20) * self.route_scale, indices
 
 
 class SharedExpert(nn.Module):
@@ -156,13 +309,17 @@ class MoE(nn.Module):
         # intermediate-width slice; the shared expert stays replicated.
         self.group = None
         self.shared_sharded = False
+        self.layer_id = -1            # set by Block (the routing policy / telemetry are per layer)
 
     def __call__(self, x: mx.array, image_mask: mx.array | None = None) -> mx.array:
         shape = x.shape
         xf = x.reshape(-1, self.dim)
         with span("moe.gate"):
             weights, indices = self.gate(
-                xf, None if image_mask is None else image_mask.reshape(-1))
+                xf, None if image_mask is None else image_mask.reshape(-1),
+                _ACTIVE_POLICY if xf.shape[0] <= _ROUTE_LOG_MAX_ROWS else None, self.layer_id)
+        if _ROUTE_LOG_ON and xf.shape[0] <= _ROUTE_LOG_MAX_ROWS:
+            _ROUTE_LOG.append((self.layer_id, indices, weights))
         with span("moe.switch_mlp"):
             y = self.experts(xf, indices)                        # [tokens, topk, dim]
         # Attribution spans only (zero wall cost): the tail below was previously
