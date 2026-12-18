@@ -34,6 +34,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from .config import ModelArgs
+from . import donation_probe as _donation
 from .dequant import dequant_fp8_rows
 
 
@@ -261,8 +262,14 @@ class Engram(nn.Module):
         bool, False shuts the gate so those positions (image spans) pass
         through untouched (reference ``Engram.forward``)."""
         rows = self.embed(hash_ids)                              # [B, L, cols, hd] fp32
+        if _donation.LAYERS and x.shape[1] <= 16:                # DIAGNOSTIC bisect (DSV41_DONATION_PROBE=layers)
+            _donation.seg("engram.embed", rows)
         rows = rows.reshape(*rows.shape[:-2], -1).astype(x.dtype)
+        if _donation.LAYERS and x.shape[1] <= 16:
+            _donation.seg("engram.rows dtype=%s shape=%s wkv=%s" % (rows.dtype, tuple(rows.shape), type(self.wkv).__name__), rows)
         kv = self.wkv(rows)                                      # [B, L, (hc+1)*dim]
+        if _donation.LAYERS and x.shape[1] <= 16:
+            _donation.seg("engram.wkv", kv)
         key = kv[..., :self.hc_mult * self.dim].astype(mx.float32)
         value = kv[..., self.hc_mult * self.dim:].astype(mx.float32)
         key = key.reshape(*key.shape[:-1], self.hc_mult, self.dim)
