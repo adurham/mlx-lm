@@ -223,6 +223,50 @@ class ScopeAndLogTest(unittest.TestCase):
         self.assertEqual(w.shape, (4, 3))
 
 
+class AblationTest(unittest.TestCase):
+    """PROFILING-ONLY ``abl=`` tokens: the forward drops a component so its wall time shows what the component costs."""
+
+    def _moe(self):
+        args = _args()
+        mx.random.seed(11)
+        moe = M.MoE(args)
+        moe.gate.weight = mx.random.normal(moe.gate.weight.shape) * 0.5
+        moe.layer_id = 2
+        mx.eval(moe.parameters())
+        return moe
+
+    def test_grammar_and_identity(self) -> None:
+        p = M.RoutePolicy.parse("k=6,abl=experts/shared")
+        self.assertEqual(sorted(p.ablate), ["experts", "shared"])
+        self.assertEqual(p.id, "k=6,abl=experts/shared")
+        self.assertEqual(M.RoutePolicy.parse(p.id).id, p.id)
+        self.assertFalse(p.applies(3, 6), "k=6 keeps every expert: an ablation spec must not also cut")
+        self.assertEqual(M.RoutePolicy.parse("k=4").ablate, frozenset())
+
+    def test_ablated_experts_leave_only_the_shared_expert(self) -> None:
+        moe, x = self._moe(), _x(4)
+        shared_only = np.array(moe.shared_experts(x).astype(mx.float32).astype(x.dtype))
+        with M.route_scope(M.RoutePolicy.parse("k=6,abl=experts")):
+            got = np.array(moe(x))
+        self.assertTrue(np.allclose(got, shared_only, atol=1e-5))
+        full = np.array(moe(x))
+        self.assertGreater(float(np.abs(full - got).max()), 1e-4, "non-vacuous: the routed experts contribute")
+
+    def test_ablated_shared_leaves_only_the_routed_experts(self) -> None:
+        moe, x = self._moe(), _x(4)
+        full = np.array(moe(x))
+        with M.route_scope(M.RoutePolicy.parse("k=6,abl=shared")):
+            no_shared = np.array(moe(x))
+        shared = np.array(moe.shared_experts(x).astype(mx.float32))
+        self.assertTrue(np.allclose(full - no_shared, shared, atol=1e-4))
+
+    def test_prefill_sized_calls_are_never_ablated(self) -> None:
+        moe, x = self._moe(), _x(40, seed=4)
+        base = np.array(moe(x))
+        with M.route_scope(M.RoutePolicy.parse("k=6,abl=experts/shared")):
+            self.assertTrue(np.array_equal(np.array(moe(x)), base))
+
+
 class ParseTest(unittest.TestCase):
     def test_grammar_and_id(self) -> None:
         p = M.RoutePolicy.parse("k=4")

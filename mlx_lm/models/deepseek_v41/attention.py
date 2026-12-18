@@ -33,6 +33,7 @@ import os
 import mlx.core as mx
 
 from . import collective as _coll
+from . import moe as _moe
 import mlx.nn as nn
 
 from .compressor import Compressor
@@ -142,6 +143,8 @@ class Attention(nn.Module):
         bsz, n, _ = x.shape
         rd = self.rope_head_dim
         end_pos = start_pos + n
+        _pol = _moe._ACTIVE_POLICY
+        abl = _pol.ablate if (_pol is not None and _pol.ablate and n <= 16) else frozenset()   # PROFILING ONLY (RoutePolicy abl=...)
         # Query rows: exactly the n positions this forward's rows occupy.
         c_q, s_q = self._cos_sin(mx.arange(start_pos, end_pos))
 
@@ -210,7 +213,9 @@ class Attention(nn.Module):
                     # supported DSV41_NEXT18_CAPTURE path) even with the flag OFF.
                     band = query_band(n, self.group)
                     with span("attn.indexer"):
-                        if band is None:
+                        if "indexer" in abl:
+                            cidx = mx.zeros((bsz, n, self.indexer.topk), dtype=mx.int32) if hasattr(self.indexer, "topk") else mx.zeros((bsz, n, 512), dtype=mx.int32)
+                        elif band is None:
                             cidx = self.indexer(x, qr, start_pos, offset,
                                                 self._freqvec, index_k, shared)
                         else:
@@ -245,21 +250,27 @@ class Attention(nn.Module):
             # C1: declare the window-block width as the column boundary ONLY when
             # the gate is on, so the default call stays byte-identical.
             extra = {"colsplit": n_window} if _COLSPLIT else {}
-            o = sparse_attn(q, kv_all, sink, idxs, self.softmax_scale,
-                            chunk=_PREFILL_CHUNK, kv2=kv2, split=offset, **extra)
+            if "sdpa" in abl:
+                o = mx.zeros_like(q)
+            else:
+                o = sparse_attn(q, kv_all, sink, idxs, self.softmax_scale,
+                                chunk=_PREFILL_CHUNK, kv2=kv2, split=offset, **extra)
 
         # --- inverse rope, grouped block-diagonal output LoRA ---
         with span("attn.o_proj"):
-            if not self._break_rope_inverse:
-                o = rope_tail(o, rd, c_q, s_q, inverse=True)
-            o = o.reshape(bsz, n, self.n_groups, -1)
-            if isinstance(self.wo_a, nn.Linear):
-                wo_a = self.wo_a.weight.reshape(self.n_groups, self.o_lora_rank, -1)
-                o = mx.einsum("bsgd,grd->bsgr", o.astype(mx.float32), wo_a.astype(mx.float32))
+            if "oproj" in abl:
+                out = mx.zeros((bsz, n, x.shape[-1]), dtype=x.dtype)
             else:
-                o = self.wo_a(o)                                 # grouped module -> [b, s, g, r]
-            out = self.wo_b(o.reshape(bsz, n, -1).astype(x.dtype))
-        if self.group is not None:                   # heads sharded: sum partials
+                if not self._break_rope_inverse:
+                    o = rope_tail(o, rd, c_q, s_q, inverse=True)
+                o = o.reshape(bsz, n, self.n_groups, -1)
+                if isinstance(self.wo_a, nn.Linear):
+                    wo_a = self.wo_a.weight.reshape(self.n_groups, self.o_lora_rank, -1)
+                    o = mx.einsum("bsgd,grd->bsgr", o.astype(mx.float32), wo_a.astype(mx.float32))
+                else:
+                    o = self.wo_a(o)                                 # grouped module -> [b, s, g, r]
+                out = self.wo_b(o.reshape(bsz, n, -1).astype(x.dtype))
+        if self.group is not None and "attn_allsum" not in abl:   # heads sharded: sum partials
             with span("attn.all_sum"):
                 out = _coll.all_sum(out, group=self.group)
         return out

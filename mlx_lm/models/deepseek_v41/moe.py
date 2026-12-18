@@ -98,18 +98,22 @@ class RoutePolicy:
         bias                rank the experts by the gate's biased score instead of by weight
         mask                force MASK mode for a uniform k (shadow / equivalence checks)
         nocut=0-3/38-39     layers that keep their full routing (layer ids, ranges with ``-``)
+        abl=experts/shared  PROFILING ONLY: remove components from the forward so its wall time shows what each costs in situ (outputs are garbage). Names:
+                            experts (routed experts -> zeros), shared (shared expert), moe_allsum, attn_allsum, sdpa (sparse attention core), indexer (top-k selection),
+                            oproj (attention output projections). Both TP ranks must run the same ablation.
 
     ``id`` is the canonical spec (also the warm-up key of the forward).
     """
 
-    __slots__ = ("rows", "renorm", "by_bias", "force_mask", "nocut", "id")
+    __slots__ = ("rows", "renorm", "by_bias", "force_mask", "nocut", "ablate", "id")
 
-    def __init__(self, rows, renorm=True, by_bias=False, force_mask=False, nocut=()):
+    def __init__(self, rows, renorm=True, by_bias=False, force_mask=False, nocut=(), ablate=()):
         self.rows = tuple(int(r) for r in rows)
         self.renorm = bool(renorm)
         self.by_bias = bool(by_bias)
         self.force_mask = bool(force_mask)
         self.nocut = frozenset(int(i) for i in nocut)
+        self.ablate = frozenset(str(a) for a in ablate)
         parts = (["rows=" + "/".join(str(r) for r in self.rows)] if len(set(self.rows)) > 1 or len(self.rows) > 1
                  else [f"k={self.rows[0]}"])
         if not self.renorm:
@@ -120,11 +124,13 @@ class RoutePolicy:
             parts.append("mask")
         if self.nocut:
             parts.append("nocut=" + "/".join(str(i) for i in sorted(self.nocut)))
+        if self.ablate:
+            parts.append("abl=" + "/".join(sorted(self.ablate)))
         self.id = ",".join(parts)
 
     @staticmethod
     def parse(spec: str) -> "RoutePolicy":
-        rows, renorm, by_bias, force_mask, nocut = None, True, False, False, []
+        rows, renorm, by_bias, force_mask, nocut, ablate = None, True, False, False, [], []
         for tok in (t.strip() for t in spec.split(",")):
             if not tok:
                 continue
@@ -138,6 +144,8 @@ class RoutePolicy:
                 by_bias = True
             elif tok == "mask":
                 force_mask = True
+            elif tok.startswith("abl="):
+                ablate.extend(a for a in tok[4:].split("/") if a)
             elif tok.startswith("nocut="):
                 for r in tok[6:].split("/"):
                     lo, _, hi = r.partition("-")
@@ -146,7 +154,7 @@ class RoutePolicy:
                 raise ValueError(f"RoutePolicy: unknown token {tok!r} in {spec!r}")
         if not rows or min(rows) < 1:
             raise ValueError(f"RoutePolicy: no usable k in {spec!r}")
-        return RoutePolicy(rows, renorm, by_bias, force_mask, nocut)
+        return RoutePolicy(rows, renorm, by_bias, force_mask, nocut, ablate)
 
     def applies(self, layer_id: int, topk: int) -> bool:
         return layer_id not in self.nocut and min(self.rows) < topk
@@ -320,8 +328,12 @@ class MoE(nn.Module):
                 _ACTIVE_POLICY if xf.shape[0] <= _ROUTE_LOG_MAX_ROWS else None, self.layer_id)
         if _ROUTE_LOG_ON and xf.shape[0] <= _ROUTE_LOG_MAX_ROWS:
             _ROUTE_LOG.append((self.layer_id, indices, weights))
+        abl = _ACTIVE_POLICY.ablate if (_ACTIVE_POLICY is not None and _ACTIVE_POLICY.ablate and xf.shape[0] <= _ROUTE_LOG_MAX_ROWS) else frozenset()
         with span("moe.switch_mlp"):
-            y = self.experts(xf, indices)                        # [tokens, topk, dim]
+            if "experts" in abl:
+                y = mx.zeros((xf.shape[0], indices.shape[-1], self.dim), dtype=mx.float16)
+            else:
+                y = self.experts(xf, indices)                    # [tokens, topk, dim]
         # Attribution spans only (zero wall cost): the tail below was previously
         # charged to the enclosing block span because its work drains at the
         # block's exit eval. Naming it here is what makes the per-op share
@@ -335,16 +347,21 @@ class MoE(nn.Module):
         # correctness-neutral attribution pass, and the operand order of the
         # add vs collective is load-bearing.)
         if self.group is not None and self.shared_sharded:
-            with span("moe.shared_experts"):
-                y = y + self.shared_experts(xf).astype(mx.float32)
-            with span("moe.all_sum"):
-                y = _all_sum_tail(y, self.group)
+            if "shared" not in abl:
+                with span("moe.shared_experts"):
+                    y = y + self.shared_experts(xf).astype(mx.float32)
+            if "moe_allsum" not in abl:
+                with span("moe.all_sum"):
+                    y = _all_sum_tail(y, self.group)
         elif self.group is not None:
-            with span("moe.all_sum"):
-                y = _all_sum_tail(y, self.group)
-            with span("moe.shared_experts"):
-                y = y + self.shared_experts(xf).astype(mx.float32)
+            if "moe_allsum" not in abl:
+                with span("moe.all_sum"):
+                    y = _all_sum_tail(y, self.group)
+            if "shared" not in abl:
+                with span("moe.shared_experts"):
+                    y = y + self.shared_experts(xf).astype(mx.float32)
         else:
-            with span("moe.shared_experts"):
-                y = y + self.shared_experts(xf).astype(mx.float32)
+            if "shared" not in abl:
+                with span("moe.shared_experts"):
+                    y = y + self.shared_experts(xf).astype(mx.float32)
         return y.reshape(shape).astype(x.dtype)
