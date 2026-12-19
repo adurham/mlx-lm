@@ -111,12 +111,13 @@ class _GateFixture(unittest.TestCase):
     """Save/restore the import-read module constants the way the sibling tests do."""
 
     def setUp(self) -> None:
-        self._saved = {"qsplit": IX._QSPLIT, "tile": IX._TILE,
+        self._saved = {"qsplit": IX._QSPLIT, "uneven": IX._QSPLIT_UNEVEN, "tile": IX._TILE,
                        "min_nb": IX._TILE_MIN_NB, "force": IX._TILE_FORCE,
                        "hier": IX._HIER, "fence": IX._FENCE_MIN_ROWS}
 
     def tearDown(self) -> None:
         IX._QSPLIT = self._saved["qsplit"]
+        IX._QSPLIT_UNEVEN = self._saved["uneven"]
         IX._TILE = self._saved["tile"]
         IX._TILE_MIN_NB = self._saved["min_nb"]
         IX._TILE_FORCE = self._saved["force"]
@@ -573,6 +574,68 @@ def _band_vs_full(idx, x, qr, sp, fv, ik, *, offset: int):
     _o1, p1, _ = _run_banded(idx, x, qr, sp, fv, ik, band=(n // 2, n),
                              group=FakeGroup(1), offset=offset)
     return p0 + p1, full
+
+
+class UnevenBandTest(_GateFixture):
+    """DSV41_INDEXER_QSPLIT_UNEVEN: odd prefill row counts split ceil/floor across 2 ranks and the reconstruction is byte-identical to the replicated run."""
+
+    def test_odd_rows_replicated_by_default(self) -> None:
+        IX._QSPLIT, IX._QSPLIT_UNEVEN = True, False
+        for n in (35, 65, 1773):
+            self.assertIsNone(IX.query_band(n, FakeGroup(0)), f"n={n}")
+        record({"case": "uneven_off_by_default"})
+
+    def test_odd_rows_split_ceil_floor_when_enabled(self) -> None:
+        IX._QSPLIT, IX._QSPLIT_UNEVEN = True, True
+        for n in (35, 65, 1773, 1875):
+            h = (n + 1) // 2
+            self.assertEqual(IX.query_band(n, FakeGroup(0)), (0, h), f"n={n}")
+            self.assertEqual(IX.query_band(n, FakeGroup(1)), (h, n), f"n={n}")
+        record({"case": "uneven_bands"})
+
+    def test_even_rows_and_small_n_are_unchanged(self) -> None:
+        IX._QSPLIT, IX._QSPLIT_UNEVEN = True, True
+        for n, h in ((64, 32), (78, 39), (2048, 1024)):
+            self.assertEqual(IX.query_band(n, FakeGroup(0)), (0, h))
+            self.assertEqual(IX.query_band(n, FakeGroup(1)), (h, n))
+        for n in (1, 4, 16, 17, 31, 33):            # n // 2 <= _FENCE_MIN_ROWS (16): replicated, odd or not
+            self.assertIsNone(IX.query_band(n, FakeGroup(0)), f"n={n}")
+        self.assertIsNone(IX.query_band(65, FakeGroup(0, world=4)))   # the odd rule is a 2-rank rule
+        self.assertIsNone(IX.query_band(65, None))
+        record({"case": "uneven_even_unchanged"})
+
+    def _case(self, *, hier: bool, source: bool, n: int, nb: int, seed: int, b: int = 1) -> None:
+        IX._QSPLIT, IX._QSPLIT_UNEVEN = True, True
+        IX._TILE, IX._TILE_MIN_NB, IX._TILE_FORCE = 8, 0, not hier
+        IX._HIER = hier
+        args = _args(candidate_source_layer=(0 if source else -1))
+        idx = _indexer(args, 0)
+        x, qr, sp, fv, ik = _inputs(np.random.default_rng(seed), args, b=b, n=n, nb=nb)
+        offset = 37
+        full, _ = _run_full(idx, x, qr, sp, fv, ik, offset=offset)
+        b0, b1 = IX.query_band(n, FakeGroup(0)), IX.query_band(n, FakeGroup(1))
+        self.assertEqual(b0[1], b1[0])
+        self.assertNotEqual(b0[1] - b0[0], b1[1] - b1[0])               # genuinely uneven
+        _o0, pad0, _ = _run_banded(idx, x, qr, sp, fv, ik, band=b0, group=FakeGroup(0), offset=offset)
+        _o1, pad1, _ = _run_banded(idx, x, qr, sp, fv, ik, band=b1, group=FakeGroup(1), offset=offset)
+        self.assertTrue(np.array_equal(pad0 + pad1, full), f"uneven reconstruction != replicated (hier={hier} source={source} n={n})")
+        self.assertTrue(np.all(pad0[:, b0[1]:, :] == 0) and np.all(pad1[:, :b1[0], :] == 0))
+        record({"case": "uneven_eq_replicated", "hier": hier, "source": source, "n": n, "nb": nb, "overlap": "byte-exact"})
+
+    def test_hier_source_odd(self) -> None:
+        self._case(hier=True, source=True, n=65, nb=120, seed=11)
+
+    def test_hier_plain_odd(self) -> None:
+        self._case(hier=True, source=False, n=71, nb=120, seed=12)
+
+    def test_tiled_source_odd(self) -> None:
+        self._case(hier=False, source=True, n=67, nb=120, seed=13)
+
+    def test_tiled_plain_odd(self) -> None:
+        self._case(hier=False, source=False, n=75, nb=133, seed=14)
+
+    def test_batch_two_odd(self) -> None:
+        self._case(hier=True, source=True, n=65, nb=120, seed=15, b=2)
 
 
 class NonFirstChunkBandTest(_GateFixture):

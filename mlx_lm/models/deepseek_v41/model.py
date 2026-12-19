@@ -398,6 +398,7 @@ class Model(nn.Module):
                 # a hook bug must NEVER propagate into Model.__call__ nor repeat
                 # every fence, so it is logged once and disabled on failure.
                 if hook is not None:
+                    self._fence_layer = layer.layer_id   # read by observation hooks (EXO_PREFILL_LAYER_PROF); costs one attribute store per fence
                     try:
                         hook()
                     except Exception:

@@ -219,8 +219,12 @@ class _DistributedGroup(Protocol):
 # at import, like the neighbouring DSV41_INDEXER_* knobs; the EFFECTIVE value is
 # logged once to stderr (the runner's root logger filters mlx_lm INFO records).
 _QSPLIT = os.environ.get("DSV41_INDEXER_QSPLIT", "0") == "1"
+#: DSV41_INDEXER_QSPLIT_UNEVEN=1: let the prefill split engage for ODD row counts on a 2-rank group (rank 0 takes ceil(n/2) rows, rank 1 floor(n/2): the decode split's rule). The original gate needed
+#: ``n % world == 0``, so whether a delta prefill was split depended on the PARITY of its row count (a 1773-row delta ran the indexer replicated on both ranks, a 1826-row one split). Every op after the
+#: full-row projections is row-local, so an uneven band is as exact as an even one (tests/test_dsv41_indexer_qsplit.py::UnevenBandTest compares the 2-rank reconstruction to the replicated run byte for byte).
+_QSPLIT_UNEVEN = os.environ.get("DSV41_INDEXER_QSPLIT_UNEVEN", "0") == "1"
 print(f"[DSV41] indexer qsplit: DSV41_INDEXER_QSPLIT="
-      f"{'1' if _QSPLIT else '0'} (effective at import)",
+      f"{'1' if _QSPLIT else '0'} DSV41_INDEXER_QSPLIT_UNEVEN={'1' if _QSPLIT_UNEVEN else '0'} (effective at import)",
       file=sys.stderr, flush=True)
 
 
@@ -260,8 +264,14 @@ def query_band(n: int, group: _DistributedGroup | None) -> tuple[int, int] | Non
     if not _QSPLIT or group is None:
         return None
     world = group.size()
-    if world < 2 or n % world or n // world <= _FENCE_MIN_ROWS:
+    if world < 2 or n // world <= _FENCE_MIN_ROWS:
         return None
+    if n % world:
+        if not (_QSPLIT_UNEVEN and world == 2):
+            return None
+        rows = -(-n // 2)
+        lo = group.rank() * rows
+        return (lo, min(lo + rows, n))
     rows = n // world
     lo = group.rank() * rows
     return (lo, lo + rows)
