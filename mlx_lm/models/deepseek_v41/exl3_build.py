@@ -184,6 +184,53 @@ _ENGRAM_SLICES_SMALL = int(os.environ.get("DSV41_ENGRAM_SLICES_SMALL", "16"))
 _ENGRAM_POOL_WORKERS = int(os.environ.get("DSV41_ENGRAM_POOL_WORKERS", "32") or 32)
 _ADVISE_PREFILL = os.environ.get("DSV41_ENGRAM_ADVISE_PREFILL", "0") == "1"
 _PF_LOG = os.environ.get("DSV41_ENGRAM_PF_LOG", "0") == "1"
+#: DSV41_ENGRAM_CGATHER=1 (default OFF): each slice of the prefill row read runs its pread loop in C (a ctypes call releases the GIL for the whole slice) instead of Python's os.pread loop. The ~75K preads of a
+#: 1.8K-row delta are bound by the interpreter, not the SSD (32 -> 96 pool workers changed nothing: ~6 us of GIL-held Python per row => 0.43 s read, 0.27-0.31 s of it a stall at layer 1). Same offsets, same bytes.
+#: Needs a C compiler on the host (built once into ~/.cache/dsv41); any failure prints one line and falls back to the Python loop.
+_CGATHER = os.environ.get("DSV41_ENGRAM_CGATHER", "0") == "1"
+_CGATHER_SRC = r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <unistd.h>
+int gather_rows(int fd, int64_t base, int64_t width, const int64_t *rows, int64_t lo, int64_t hi, uint8_t *out) {
+    for (int64_t i = lo; i < hi; i++) {
+        int64_t off = base + rows[i] * width;
+        int64_t got = 0;
+        while (got < width) {
+            ssize_t r = pread(fd, out + i * width + got, (size_t)(width - got), (off_t)(off + got));
+            if (r <= 0) return -1;
+            got += r;
+        }
+    }
+    return 0;
+}
+"""
+_CGATHER_LIB = [None, False]            # (loaded library, already tried)
+
+
+def _cgather_lib():
+    if _CGATHER_LIB[1]:
+        return _CGATHER_LIB[0]
+    _CGATHER_LIB[1] = True
+    try:
+        import ctypes
+        import hashlib
+        import subprocess
+
+        d = os.path.join(os.path.expanduser("~"), ".cache", "dsv41")
+        os.makedirs(d, exist_ok=True)
+        so = os.path.join(d, "engram_gather_%s.%s" % (hashlib.sha256(_CGATHER_SRC.encode()).hexdigest()[:12], "dylib" if sys.platform == "darwin" else "so"))
+        if not os.path.exists(so):
+            tmp = "%s.%d.tmp" % (so, os.getpid())
+            subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-x", "c", "-o", tmp, "-"], input=_CGATHER_SRC.encode(), check=True, capture_output=True, timeout=90)
+            os.replace(tmp, so)
+        lib = ctypes.CDLL(so)
+        lib.gather_rows.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
+        lib.gather_rows.restype = ctypes.c_int
+        _CGATHER_LIB[0] = lib
+    except Exception as e:  # noqa: BLE001 -- any failure: the Python loop
+        print("[ENGRAM] C row gather unavailable (%s: %s): Python pread loop" % (type(e).__name__, str(e)[:160]), file=sys.stderr, flush=True)
+    return _CGATHER_LIB[0]
 #: DSV41_ENGRAM_NOCACHE=1 (default off): F_NOCACHE on the engram table file descriptors. A buffered 2 KB row read pulls a whole 16 KB page (and the 64 B scale read another one): ~37K rows x 2 x 16 KB = ~1.2 GB of page-ins per
 #: prefill lookup (the measured 0.43-0.47 s read = ~2.6 GB/s); with F_NOCACHE the reads are device-block sized (no page-in amplification, no page-cache pollution on a lane that has no free memory).
 _NOCACHE = os.environ.get("DSV41_ENGRAM_NOCACHE", "0") == "1"
@@ -581,6 +628,22 @@ class LazyEngramTable(nn.Module):
         # coarse shape: the rows are split into min(_ENGRAM_SLICES, n) contiguous
         # index slices; each slice is read by ONE task looping its rows into a
         # preallocated bytearray. Same preads, same offsets, same bytes.
+        if n and _CGATHER and (lib := _cgather_lib()) is not None:
+            uq = np.ascontiguousarray(uniq, dtype=np.int64)
+            wo = np.empty((n, ww), np.uint8)
+            so = np.empty((n, ws), np.uint8)
+            k = max(1, min(_ENGRAM_SLICES_SMALL if n <= 512 else _ENGRAM_SLICES, n))
+            step = -(-n // k)
+
+            def cslurp(lo: int, hi: int, fd: int, base: int, width: int, out: np.ndarray) -> None:
+                if lib.gather_rows(fd, base, width, uq.ctypes.data, lo, hi, out.ctypes.data) != 0:
+                    raise OSError("short read of engram rows [%d, %d)" % (lo, hi))
+
+            futs = [pool.submit(cslurp, i * step, min((i + 1) * step, n), fw, bw, ww, wo) for i in range(k)]
+            futs += [pool.submit(cslurp, i * step, min((i + 1) * step, n), fs, bs, ws, so) for i in range(k)]
+            for f in futs:
+                f.result()
+            return wo, so
         wb = bytearray(n * ww)
         sb = bytearray(n * ws)
         if n:

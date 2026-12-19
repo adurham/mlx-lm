@@ -285,6 +285,29 @@ class PrefillRead(EngramLookup):
             B._NOCACHE, = (save[0],)
             B._NOCACHE_DONE.clear(); B._NOCACHE_DONE.update(save[1])
 
+    def test_c_gather_returns_the_same_bytes_as_the_python_loop(self):
+        ids = self._ids()
+        save = B._CGATHER
+        try:
+            B._CGATHER = True
+            if B._cgather_lib() is None:
+                self.skipTest("no C compiler on this host")
+            self.tbl.prefetch(ids)
+            np.testing.assert_array_equal(np.array(self.tbl(ids)), self._expect(ids))            # prefill-sized (n=40), through the C path
+            uniq = np.unique(ids.reshape(-1))
+            B._CGATHER = False
+            w_py, s_py = self.tbl._read(uniq)
+            B._CGATHER = True
+            w_c, s_c = self.tbl._read(uniq)
+            np.testing.assert_array_equal(w_py, w_c)
+            np.testing.assert_array_equal(s_py, s_c)
+            self.assertEqual(w_c.shape, w_py.shape)
+        finally:
+            B._CGATHER = save
+
+    def test_c_gather_is_off_by_default(self):
+        self.assertFalse(B._CGATHER)
+
     def test_log_is_silent_by_default_and_for_decode_sized_lookups(self):
         B._PF_LOG = False
         err = io.StringIO()
