@@ -175,6 +175,19 @@ __all__ = [
 # score bodies (structurally identical to indexer._score_body_eager, with a
 # dtype parameter so the coarse pass can run bf16 and the exact pass fp32)
 # --------------------------------------------------------------------------
+def _score_shared_columns_eager(q: mx.array, keys: mx.array, w: mx.array) -> mx.array:
+    s = mx.einsum("bshd,btd->bsht", q, keys)
+    s = mx.maximum(s, 0.0) * w[..., None]
+    return mx.sum(s, axis=2)
+
+
+# The same expression under mx.compile: the ``relu * w`` pair fuses into ONE elementwise kernel, so the [b, n, h, t] intermediate is written once and read once fewer times (6 passes -> 4).
+# BIT-IDENTICAL to the eager expression (each fused op keeps its own dtype rounding; pinned by tests/test_dsv41_lagged_eval.py::test_compiled_score_bit_identical and, at the production shape on a
+# Studio, by depth/idx_prefill_bench.py: 148.0 -> 117.0 ms for n=913 rows x 122.8K keys). DSV41_HIER_COMPILE=1 turns it on (default off until the lane A/B).
+_COMPILE_SCORE = env_depth("DSV41_HIER_COMPILE", 0) > 0
+_score_shared_columns_compiled = mx.compile(_score_shared_columns_eager)
+
+
 def _score_shared_columns(q: mx.array, keys: mx.array, w: mx.array) -> mx.array:
     """Score a *shared* key strip: q [b,n,h,d], keys [b,t,d] -> [b,n,t].
 
@@ -182,9 +195,7 @@ def _score_shared_columns(q: mx.array, keys: mx.array, w: mx.array) -> mx.array:
     (``einsum -> relu -> *w -> head-sum``), so an fp32 call is elementwise equal
     to the production per-tile score for the same columns.
     """
-    s = mx.einsum("bshd,btd->bsht", q, keys)
-    s = mx.maximum(s, 0.0) * w[..., None]
-    return mx.sum(s, axis=2)
+    return (_score_shared_columns_compiled if _COMPILE_SCORE else _score_shared_columns_eager)(q, keys, w)
 
 
 def _score_gathered_columns(q: mx.array, keys: mx.array, w: mx.array) -> mx.array:

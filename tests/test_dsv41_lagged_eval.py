@@ -216,3 +216,27 @@ def test_sparse_attn_lag_two_source_bit_identical(monkeypatch):
         got = np.array(o)
         ref = got if ref is None else ref
         _same(ref, got, "two-source sparse_attn lag %d" % lag)
+
+
+# ------------------------------------------------- compiled score expression
+def test_compiled_score_bit_identical(monkeypatch):
+    """DSV41_HIER_COMPILE fuses ``relu * w`` into one kernel; every fused op keeps its dtype rounding, so the strip scores and the whole coarse pass equal the eager expression bit for bit."""
+    rng = np.random.default_rng(21)
+    b, n, h, d, t = 1, 40, 8, 64, 512
+    q = mx.array(rng.standard_normal((b, n, h, d)).astype(np.float32)).astype(mx.bfloat16)
+    keys = mx.array(rng.standard_normal((b, t, d)).astype(np.float32)).astype(mx.bfloat16)
+    w = mx.array(rng.standard_normal((b, n, h)).astype(np.float32)).astype(mx.bfloat16)
+    eager = H._score_shared_columns_eager(q, keys, w)
+    comp = H._score_shared_columns_compiled(q, keys, w)
+    mx.eval(eager, comp)
+    _same(np.array(eager.astype(mx.float32)), np.array(comp.astype(mx.float32)), "strip score bf16")
+    # the whole coarse pass, switch off vs on
+    qf, kf, wf = _inputs(4)
+    lens = mx.full((qf.shape[1], 1), kf.shape[1], mx.int32)
+    got = {}
+    for on in (False, True):
+        monkeypatch.setattr(H, "_COMPILE_SCORE", on)
+        bm = H.coarse_block_scores(qf, kf, wf, lens, block=8, strip=256)
+        mx.eval(bm)
+        got[on] = np.array(bm)
+    _same(got[False], got[True], "coarse pass compile on/off")
