@@ -273,3 +273,37 @@ def test_fused_coarse_plumbing_matches_the_strip_loop(monkeypatch):
     tb = np.array(H.top_blocks(mx.array(b), 64, block_size=8))
     same_rows = float(np.mean([set(x) == set(y) for x, y in zip(ta[0], tb[0])]))
     assert same_rows >= 0.9, "top-64 block sets differ on %.0f%% of rows" % (100 * (1 - same_rows))
+
+
+# ------------------------------------------- real-data capture hook (diagnostic)
+def test_indexer_dump_is_inert_by_default_and_captures_source_layers(monkeypatch, tmp_path):
+    """DSV41_DUMP_INDEXER_DIR: unset = no files and the same outputs; set = the full-pool source-layer call is written once (q32, index_k bf16, w32, lens, top_v/top_i, meta) and round-trips."""
+    n, nb, h, d = 48, 1536, 8, 64
+    q, k, w = _inputs(21, n=n, nb=nb, h=h, d=d)
+    lens = (mx.arange(n)[:, None] + (nb - n + 1)).astype(mx.int32)
+    monkeypatch.setattr(H, "_DUMP_DIR", "")
+    v0, i0, _ = H.hierarchical_topk_prod(q, k, w, lens, 64, 8, 256, 80, 16)
+    mx.eval(v0, i0)
+    assert list(tmp_path.iterdir()) == []
+
+    monkeypatch.setattr(H, "_DUMP_DIR", str(tmp_path))
+    monkeypatch.setattr(H, "_DUMP_MIN_ROWS", 1)
+    monkeypatch.setattr(H, "_DUMP_MIN_KEYS", 1)
+    monkeypatch.setattr(H, "_DUMP_MAX_CALLS", 1)
+    monkeypatch.setattr(H, "_dump_calls", [0])
+    v1, i1, _ = H.hierarchical_topk_prod(q, k, w, lens, 64, 8, 256, 80, 16)
+    v2, i2, _ = H.hierarchical_topk_prod(q, k, w, lens, 64, 8, 256, 80, 16)       # over the call budget: not written
+    mx.eval(v1, i1, v2, i2)
+    assert np.array_equal(np.array(i0), np.array(i1)) and np.array_equal(np.array(i1), np.array(i2))
+    files = sorted(tmp_path.iterdir())
+    assert len(files) == 1 and files[0].name.startswith("src0_n%d_nb%d_pid" % (n, nb))
+    z = mx.load(str(files[0]))
+    assert set(z) == {"q32", "index_k", "w32", "lens", "top_v", "top_i", "meta"}
+    assert z["index_k"].dtype == mx.bfloat16 and tuple(z["index_k"].shape) == (1, nb, d)
+    assert np.array_equal(np.array(z["top_i"]), np.array(i1)) and np.array_equal(np.array(z["q32"]), np.array(q))
+    assert list(np.array(z["meta"])) == [64, 8, 16]
+
+    cmask = mx.ones((1, n, nb), dtype=mx.bool_)                                    # a consumer-layer call is never captured
+    monkeypatch.setattr(H, "_DUMP_MAX_CALLS", 5)
+    H.hierarchical_topk_prod(q, k, w, lens, 64, 8, 256, 80, 16, cand_mask=cmask)
+    assert len(list(tmp_path.iterdir())) == 1

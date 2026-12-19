@@ -136,6 +136,9 @@ them as ``DSV41_INDEXER_HIER_BLOCK`` / ``DSV41_INDEXER_HIER_STRIP`` /
 
 from __future__ import annotations
 
+import os
+import sys
+
 import mlx.core as mx
 
 from .lagged_eval import Lag, env_depth
@@ -156,6 +159,35 @@ LAG_EXACT = env_depth("DSV41_LAG_EXACT", 0)      # exact_rescore_streaming: [b, 
 # block near the k+overfetch boundary can rank differently. Rows go through the one 64-row launch shape (the last chunk is zero-padded: one kernel variant, one JIT compile).
 _FUSED_COARSE = env_depth("DSV41_HIER_FUSED_COARSE", 0) > 0
 _FUSED_ROWS = max(16, env_depth("DSV41_HIER_FUSED_ROWS", 64))
+
+# Real-data capture (DSV41_DUMP_INDEXER_DIR=/path, diagnostic, default OFF, never set in production): the first DSV41_DUMP_INDEXER_MAX_CALLS (4) full-pool SOURCE-layer calls (no candidate mask, at least
+# DSV41_DUMP_INDEXER_MIN_ROWS (512) rows and DSV41_DUMP_INDEXER_MIN_KEYS (200000) keys, i.e. the deep delta prefill's L02/L08/L14/L20) write their real inputs and the production selection to
+# <dir>/src<i>_n<rows>_nb<keys>_pid<pid>.npz (q32 fp32 [1,n,h,d], index_k bf16 [1,nb,d], w32 [1,n,h], lens [n,1], top_v / top_i [1,n,k], meta [k, block, overfetch]) for offline recall and
+# kernel experiments on real data: fused-vs-chain-vs-oracle selection quality, cascade prefilters, kernel benches. One-off evals; a failure only prints a line to stderr.
+_DUMP_DIR = os.environ.get("DSV41_DUMP_INDEXER_DIR", "")
+_DUMP_MIN_ROWS = int(os.environ.get("DSV41_DUMP_INDEXER_MIN_ROWS", "512") or 512)
+_DUMP_MIN_KEYS = int(os.environ.get("DSV41_DUMP_INDEXER_MIN_KEYS", "200000") or 200000)
+_DUMP_MAX_CALLS = int(os.environ.get("DSV41_DUMP_INDEXER_MAX_CALLS", "4") or 4)
+_dump_calls = [0]
+
+
+def _maybe_dump(q32, index_k, w32, lens, top_v, top_i, cand_mask, k, block, overfetch):
+    if not _DUMP_DIR or cand_mask is not None or _dump_calls[0] >= _DUMP_MAX_CALLS:
+        return
+    n, nb = int(q32.shape[1]), int(index_k.shape[1])
+    if n < _DUMP_MIN_ROWS or nb < _DUMP_MIN_KEYS:
+        return
+    try:
+        os.makedirs(_DUMP_DIR, exist_ok=True)
+        i = _dump_calls[0]
+        _dump_calls[0] += 1
+        path = os.path.join(_DUMP_DIR, "src%d_n%d_nb%d_pid%d.npz" % (i, n, nb, os.getpid()))
+        mx.savez(path, q32=q32, index_k=index_k, w32=w32, lens=lens, top_v=top_v, top_i=top_i,
+                 meta=mx.array([int(k), int(block), int(overfetch)], dtype=mx.int32))
+        print("[DSV41] indexer dump %d: %s" % (i, path), file=sys.stderr, flush=True)
+    except Exception as e:  # diagnostic only: never take the lane down
+        print("[DSV41] indexer dump failed: %r" % (e,), file=sys.stderr, flush=True)
+
 
 # --- prototype knobs (see "M2 knobs" above) ---------------------------------
 HIER_BLOCK = 8            # columns per coarse block (== candidate_block_size)
@@ -704,4 +736,6 @@ def hierarchical_topk_prod(q32: mx.array, index_k: mx.array, w32: mx.array,
     top_v, top_i = exact_rescore_streaming(
         q32, index_k, w32, lens, blocks, strip=exact_strip, k=k, block=block,
         col_mask=cand_mask)
+    if _DUMP_DIR:
+        _maybe_dump(q32, index_k, w32, lens, top_v, top_i, cand_mask, kk, block, overfetch)
     return top_v, top_i, mask
