@@ -112,6 +112,16 @@ class SharedState:
         self.image_mask = None         # [b, n] bool, True on image-span rows (VL routing bias)
 
 
+# Profiling hook (exo EXO_PREFILL_LAYER_PROF=split): when set, a multi-row forward evaluates the layer's residual stream right after the attention half and right after the FFN half and calls
+# ``_SPLIT_HOOK(layer_id, "attn" | "ffn")`` so the caller can read the GPU-busy time of each half. None (the default) costs one global read per layer.
+_SPLIT_HOOK: "Callable[[int, str], None] | None" = None
+
+
+def set_split_hook(fn: "Callable[[int, str], None] | None") -> None:
+    global _SPLIT_HOOK
+    _SPLIT_HOOK = fn
+
+
 class Block(nn.Module):
     def __init__(self, layer_id: int, args: ModelArgs):
         super().__init__()
@@ -186,6 +196,9 @@ class Block(nn.Module):
         x = hc_expand(h, x, attn_post, attn_comb)
         if dup_hc:
             x = x + 0.0 * hc_expand(h, x, attn_post, attn_comb)
+        if _SPLIT_HOOK is not None and x.shape[1] > 16:
+            mx.eval(x)
+            _SPLIT_HOOK(lid, "attn")
         if _bis:
             _donation.seg("n=%d L%d b3 hc_expand(attn)" % (x.shape[1], lid), x)
         h, ffn_pre, ffn_post, ffn_comb = mixes_and_collapse(
@@ -204,6 +217,9 @@ class Block(nn.Module):
         x = hc_expand(h, x, ffn_post, ffn_comb)
         if dup_hc:
             x = x + 0.0 * hc_expand(h, x_in, ffn_post, ffn_comb)
+        if _SPLIT_HOOK is not None and x.shape[1] > 16:
+            mx.eval(x)
+            _SPLIT_HOOK(lid, "ffn")
         return x, ffn_pre
 
 
