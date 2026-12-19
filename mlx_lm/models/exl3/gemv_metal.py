@@ -1878,6 +1878,154 @@ def _mm_seg_source(k: int, cb: CodebookMode) -> str:
 """
 
 
+# v19f (EXL3_MM_SEG=v19f, default OFF): the same segmented GEMM with BN = 128 output columns per threadgroup (each simdgroup 32 rows x 64 columns: C[4][8]). Every output element still accumulates the
+# same products in the same order (k stage ascending, k2 ascending), so the result is BIT-IDENTICAL to v19d. What changes is the traffic and sync per MMA: the A (activation) fragments, loaded device-direct
+# for every k step, are re-read by half as many column-block threadgroups (6 GB per MoE layer at 1826 rows -> 3 GB), and the two barriers per 32-deep stage are amortised over twice the MMAs. Needs out_e % 128 == 0
+# (DSv4.1: 2304 and 5120). Register budget: 64 accumulator + 8 B-fragment registers per lane (v21's 256-thread tile regressed on pressure; this keeps 128 threads).
+_MM_BN_WIDE = 128
+_MM_WS_WIDE = 136                     # wblk row stride in halfs (32 rows x 128 cols, padded)
+_NCF_WIDE = 8                         # 8x8 column fragments per simdgroup
+
+
+def _mma_wide_full() -> str:
+    lines = ["            for (uint k2 = 0u; k2 < 4u; k2++) {",
+             "                const threadgroup half* wrow = &wblk[k2 * 8u * %du + sgc * 64u];" % _MM_WS_WIDE]
+    for c in range(_NCF_WIDE):
+        lines += ["                simdgroup_half8x8 bf%d;" % c, "                simdgroup_load(bf%d, wrow + %du, %du);" % (c, 8 * c, _MM_WS_WIDE)]
+    for r in range(4):
+        lines += ["                {", "                    simdgroup_half8x8 a;",
+                  "                    simdgroup_load(a, xrow + (ulong)(%du) * in_features + ks * 32u + k2 * 8u, in_features);" % (r * 8)]
+        lines += ["                    simdgroup_multiply_accumulate(C[%d][%d], a, bf%d, C[%d][%d]);" % (r, c, c, r, c) for c in range(_NCF_WIDE)]
+        lines += ["                }"]
+    lines += ["            }"]
+    return "\n".join(lines) + "\n"
+
+
+def _mma_wide_rows() -> str:
+    """Dead 8-row fragments skipped like v19d: one guarded block per row fragment with a LITERAL row index (static register allocation)."""
+    out = []
+    for r in range(4):
+        out += ["            if (rlive > %du) {" % r, "                for (uint k2 = 0u; k2 < 4u; k2++) {",
+                "                    const threadgroup half* wrow = &wblk[k2 * 8u * %du + sgc * 64u];" % _MM_WS_WIDE]
+        for c in range(_NCF_WIDE):
+            out += ["                    simdgroup_half8x8 bf%d;" % c, "                    simdgroup_load(bf%d, wrow + %du, %du);" % (c, 8 * c, _MM_WS_WIDE)]
+        out += ["                    simdgroup_half8x8 a;",
+                "                    simdgroup_load(a, xrow + (ulong)(%du) * in_features + ks * 32u + k2 * 8u, in_features);" % (r * 8)]
+        out += ["                    simdgroup_multiply_accumulate(C[%d][%d], a, bf%d, C[%d][%d]);" % (r, c, c, r, c) for c in range(_NCF_WIDE)]
+        out += ["                }", "            }"]
+    return "\n".join(out) + "\n"
+
+
+def _mm_seg_source_wide(k: int, cb: CodebookMode) -> str:
+    packed_u32 = k * 256 // 32
+    decode = _decode_expr(cb, cw_in="cw")
+    if os.environ.get("EXL3_MM_NODECODE", "0") == "1":
+        decode = "float dq_val = float(cw & 1u);"
+    decode_lines = decode_bs(decode)
+    ws, bn, ncf = _MM_WS_WIDE, _MM_BN_WIDE, _NCF_WIDE
+    return f"""
+#define PACKED_U32 {packed_u32}
+#define K_BITS {k}
+
+    uint b = threadgroup_position_in_grid.y;
+    if (b >= nbr[0]) {{
+        return;
+    }}
+    uint colb = threadgroup_position_in_grid.x;
+    uint tid = thread_position_in_threadgroup.x;     // 128 threads
+    uint lane = tid & 31u;
+    uint sgid = tid >> 5u;
+    uint sgr = sgid >> 1u;                            // 2x2 simdgroup grid
+    uint sgc = sgid & 1u;
+
+    uint in_tiles = dims[0];
+    uint tiles_per_e = dims[1];
+    uint src_tiles = dims[2];
+    uint tn_base = dims[3];
+    uint out_e = dims[4];
+    uint nb_max = dims[5];
+    uint in_features = in_tiles * 16u;
+
+    uint e = blk_tab[b];
+    uint row0 = blk_tab[nb_max + b];
+    uint blk_len = blk_tab[2u * nb_max + b];
+    uint tn0 = tn_base + e * tiles_per_e + colb * {bn // 16}u;
+
+    uint dcol = tid >> 3u;
+    uint rp = tid & 7u;
+    uint i0_[2];
+    uint i1_[2];
+    uint sh_[2];
+    for (uint j = 0u; j < 2u; j++) {{
+        uint src = inv_perm[(2u * rp + j) * 16u + dcol];
+        uint t = src >> 1u;
+        int b0 = int(t) * 2 * K_BITS + K_BITS - 16 + 256 * K_BITS;
+        int b2 = b0 + K_BITS + 16;
+        i0_[j] = uint(b0 / 32) % PACKED_U32;
+        i1_[j] = uint((b2 - 1) / 32) % PACKED_U32;
+        sh_[j] = uint(((b2 - 1) / 32 + 1) * 32 - b2) + ((src & 1u) ? 0u : K_BITS);
+    }}
+
+{_GUARD}
+    threadgroup half wblk[32u * {ws}u];   // 2 in-tiles x {bn // 16} out-tiles
+    threadgroup float csc[4u * 64u];
+
+    simdgroup_float8x8 C[4][{ncf}];
+    for (uint r = 0u; r < 4u; r++) {{
+        for (uint c = 0u; c < {ncf}u; c++) {{
+            C[r][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }}
+    }}
+
+    const device half* xrow = xh + (ulong)(row0 + sgr * 32u) * in_features;
+    uint stages = in_tiles >> 1u;             // in_tiles is even (>=32)
+    for (uint ks = 0u; ks < stages; ks++) {{
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint it2 = 0u; it2 < 2u; it2++) {{
+            uint tk = ks * 2u + it2;
+            for (uint lt = 0u; lt < {bn // 16}u; lt++) {{
+                const device uint* words =
+                    trellis + ((ulong)tk * src_tiles + tn0 + lt) * PACKED_U32;
+                for (uint j = 0u; j < 2u; j++) {{
+                    ulong merged =
+                        ((ulong)words[i0_[j]] << 32) | (ulong)words[i1_[j]];
+                    uint cw = uint(merged >> sh_[j]) & 0xFFFFu;
+{decode_lines}
+                    wblk[(it2 * 16u + 2u * rp + j) * {ws}u + lt * 16u + dcol] =
+                        half(dq_val);
+                }}
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (rlive == 4u) {{
+{_mma_wide_full()}        }} else if (rlive > 0u) {{
+{_mma_wide_rows()}        }}
+    }}
+
+    uint cb0 = colb * {bn}u + sgc * {bn // 2}u;
+    uint rbase = sgr * 32u;
+    for (uint r = 0u; r < 4u; r++) {{
+        if (rbase + r * 8u >= blk_len) {{
+            break;
+        }}
+        for (uint cf = 0u; cf < {ncf}u; cf++) {{
+            simdgroup_store(C[r][cf], &csc[sgid * 64u], 8u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = lane; i < 64u; i += 32u) {{
+                uint rr = i >> 3u;
+                uint cc = i & 7u;
+                uint gr = rbase + r * 8u + rr;
+                if (gr < blk_len) {{
+                    out[(ulong)(row0 + gr) * out_e + cb0 + cf * 8u + cc] =
+                        half(csc[sgid * 64u + i]);
+                }}
+            }}
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+    }}
+"""
+
+
 def decode_bs(decode: str) -> str:
     """Strip ``//`` comments (line splicing runs BEFORE comment removal in
     the preprocessor) and drop blank lines; used for code inlined into
@@ -1912,8 +2060,10 @@ def inner_mm_seg_mlx(
     cb = CodebookMode(cb)
     in_tiles, src_tiles, _ = trellis_u16.shape
     nb_max = int(blk_tab.shape[1])
-    if out_e % _MM_BN != 0:
-        raise ValueError(f"out_e {out_e} not a multiple of {_MM_BN}")
+    wide = _MM_SEG_VERSION == "v19f"
+    bn = _MM_BN_WIDE if wide else _MM_BN
+    if out_e % bn != 0:
+        raise ValueError(f"out_e {out_e} not a multiple of {bn}")
     if in_tiles % 2 != 0:
         raise ValueError("in_tiles must be even")
     if int(xh_sorted.shape[0]) < n_rows + _MM_BM:
@@ -1921,13 +2071,16 @@ def inner_mm_seg_mlx(
     key = (k, int(cb), _MM_SEG_VERSION)
     kernel = _mm_seg_kernels.get(key)
     if kernel is None:
-        src = _mm_seg_source(k, cb)
-        if _MM_SEG_VERSION in ("v19d", "v19e"):
-            src = _mm_seg_hoisted(src) if _MM_SEG_VERSION == "v19e" else _mm_seg_guarded(src)
-        elif _MM_SEG_VERSION != "v19c":
-            raise ValueError(
-                f"EXL3_MM_SEG={_MM_SEG_VERSION!r} is not one of v19c/v19d/v19e"
-            )
+        if wide:
+            src = _mm_seg_source_wide(k, cb)
+        else:
+            src = _mm_seg_source(k, cb)
+            if _MM_SEG_VERSION in ("v19d", "v19e"):
+                src = _mm_seg_hoisted(src) if _MM_SEG_VERSION == "v19e" else _mm_seg_guarded(src)
+            elif _MM_SEG_VERSION != "v19c":
+                raise ValueError(
+                    f"EXL3_MM_SEG={_MM_SEG_VERSION!r} is not one of v19c/v19d/v19e/v19f"
+                )
         kernel = _mm_seg_kernels[key] = mx.fast.metal_kernel(
             name=f"exl3_mm_seg_k{k}_cb{int(cb)}_{_MM_SEG_VERSION}",
             input_names=["xh", "trellis", "inv_perm", "blk_tab", "nbr", "dims"],
@@ -1948,7 +2101,7 @@ def inner_mm_seg_mlx(
             dims,
         ],
         template=[("T", mx.float16)],
-        grid=((out_e // _MM_BN) * _GEM_THREADS, nb_max, 1),
+        grid=((out_e // bn) * _GEM_THREADS, nb_max, 1),
         threadgroup=(_GEM_THREADS, 1, 1),
         output_shapes=[(n_rows, out_e)],
         output_dtypes=[mx.float16],

@@ -350,3 +350,36 @@ def test_exact_kernel_guard_keeps_unsupported_shapes_on_the_streamed_pass(monkey
     mx.eval(v, i)
     assert tuple(v.shape) == (1, n, 16)
     assert not H._exact_kernel_ok(q, keys, blocks, 16, 8)
+
+
+def test_consumer_kernel_plumbing_matches_the_staged_consumer_path(monkeypatch):
+    """A consumer layer through the one-dispatch candidate kernel (kernel replaced by its MLX reference) selects exactly what the staged pipeline (coarse over candidate blocks -> top blocks -> exact) selects, and
+    the candidate source publishes its (ids, valid) pair only when asked."""
+    from mlx_lm.models.deepseek_v41 import indexer_exact_kernel as EK
+
+    n, nb, h, d, kk, block = 48, 1536, 8, 64, 64, 8
+    q1, keys, w1 = _inputs(41, n=n, nb=nb, h=h, d=d)
+    q2, _unused, w2 = _inputs(42, n=n, nb=nb, h=h, d=d)
+    lens = (mx.arange(n)[:, None] + (nb - n + 1)).astype(mx.int32)
+    ids = []
+    _v, _i, cmask = H.hierarchical_topk_prod(q1, keys, w1, lens, kk, block, 256, 80, 16, cand_src=(40, block), ids_out=ids)
+    mx.eval(cmask)
+    assert len(ids) == 1 and tuple(ids[0][0].shape) == (1, n, 40) and ids[0][0].dtype == mx.int32 and ids[0][1].dtype == mx.bool_
+    _v0, _i0, none_ids = H.hierarchical_topk_prod(q1, keys, w1, lens, kk, block, 256, 80, 16, cand_src=(40, block))
+    mx.eval(_v0)
+    ref_v, ref_i, m = H.hierarchical_topk_prod(q2, keys, w2, lens, kk, block, 256, 80, 16, cand_mask=cmask, consumer_skip=True)
+    assert m is None
+    monkeypatch.setattr(H, "_CAND_KERNEL", True)
+    monkeypatch.setattr(EK, "supported", lambda *a: True)
+    monkeypatch.setattr(EK, "scores_gathered", EK.reference)
+    got_v, got_i, m2 = H.hierarchical_topk_prod(q2, keys, w2, lens, kk, block, 256, 80, 16, cand_mask=cmask, consumer_skip=True, cand_ids=ids[0])
+    mx.eval(ref_v, ref_i, got_v, got_i)
+    assert m2 is None and got_v.shape == ref_v.shape == (1, n, kk)
+    assert np.array_equal(np.array(got_i), np.array(ref_i))
+    a, b = np.array(got_v), np.array(ref_v)
+    assert np.array_equal(np.isfinite(a), np.isfinite(b)) and np.allclose(a[np.isfinite(a)], b[np.isfinite(b)], rtol=1e-5, atol=1e-5)
+    # no ids published (or the flag off): the staged path runs
+    monkeypatch.setattr(H, "_CAND_KERNEL", False)
+    v3, i3, _ = H.hierarchical_topk_prod(q2, keys, w2, lens, kk, block, 256, 80, 16, cand_mask=cmask, consumer_skip=True, cand_ids=ids[0])
+    mx.eval(v3, i3)
+    assert np.array_equal(np.array(i3), np.array(ref_i))

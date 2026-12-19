@@ -73,6 +73,21 @@ _COLSPLIT = os.environ.get("DSV41_SPARSE_COLSPLIT", "0") == "1"
 _DECODE_COLSPLIT = os.environ.get("DSV41_SPARSE_DECODE_COLSPLIT", "1") == "1"   # decode / verify: declare the [window | compressed] column boundary (see sparse_attention)
 
 
+#: DSV41_ATTN_ALLSUM_SPLIT=P (default 1 = off): a PREFILL attention output of at least DSV41_ATTN_ALLSUM_SPLIT_MIN_ROWS (512) rows is projected (wo_a / wo_b) and all-summed in P row chunks. The all_sum is a CPU-stream
+#: primitive (JACCL: ~7.4 ms for the 18 MB of a 1826-row delta, the GPU idles behind it); with chunks the collective of chunk i runs while the GPU projects chunk i+1, so only the LAST chunk's collective (1/P of the
+#: payload) is exposed. Every row is projected and summed exactly as before (rows are independent in both the GEMMs and the element-wise bf16 sum): bit-identical output.
+_ALLSUM_SPLIT = int(os.environ.get("DSV41_ATTN_ALLSUM_SPLIT", "1") or 1)
+_ALLSUM_SPLIT_MIN_ROWS = int(os.environ.get("DSV41_ATTN_ALLSUM_SPLIT_MIN_ROWS", "512") or 512)
+
+
+def _rows_pipelined_allsum(o, fn, group, parts: int):
+    """all_sum of ``fn(rows)`` over ``parts`` contiguous row chunks of ``o`` ([b, n, ...]), concatenated back along axis 1."""
+    n = int(o.shape[1])
+    bounds = [(i * n) // parts for i in range(parts + 1)]
+    outs = [_coll.all_sum(fn(o[:, a:b]), group=group) for a, b in zip(bounds, bounds[1:]) if b > a]
+    return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=1)
+
+
 def window_idx_matrix(wp: int, n: int, window: int) -> mx.array:
     """[n, W_eff] window indices into concat([prev_window(wp), chunk(n)]).
 
@@ -297,17 +312,25 @@ class Attention(nn.Module):
                                               chunk=_PREFILL_CHUNK, kv2=kv2, split=offset, **extra)
 
         # --- inverse rope, grouped block-diagonal output LoRA ---
-        def _oproj(o):
-            if not self._break_rope_inverse:
-                o = rope_tail(o, rd, c_q, s_q, inverse=True)
-            o = o.reshape(bsz, n, self.n_groups, -1)
+        def _oproj_rows(o):                                      # rope already applied; any row chunk
+            rows = o.shape[1]
+            o = o.reshape(bsz, rows, self.n_groups, -1)
             if isinstance(self.wo_a, nn.Linear):
                 wo_a = self.wo_a.weight.reshape(self.n_groups, self.o_lora_rank, -1)
                 o = mx.einsum("bsgd,grd->bsgr", o.astype(mx.float32), wo_a.astype(mx.float32))
             else:
                 o = self.wo_a(o)                                 # grouped module -> [b, s, g, r]
-            return self.wo_b(o.reshape(bsz, n, -1).astype(x.dtype))
+            return self.wo_b(o.reshape(bsz, rows, -1).astype(x.dtype))
 
+        def _oproj(o):
+            if not self._break_rope_inverse:
+                o = rope_tail(o, rd, c_q, s_q, inverse=True)
+            return _oproj_rows(o)
+
+        if self.group is not None and not abl and _ALLSUM_SPLIT > 1 and n >= _ALLSUM_SPLIT_MIN_ROWS and bsz == 1:
+            with span("attn.o_proj"):
+                o_r = o if self._break_rope_inverse else rope_tail(o, rd, c_q, s_q, inverse=True)
+                return _rows_pipelined_allsum(o_r, _oproj_rows, self.group, _ALLSUM_SPLIT)
         with span("attn.o_proj"):
             if "oproj" in abl:
                 out = mx.zeros((bsz, n, x.shape[-1]), dtype=x.dtype)

@@ -922,6 +922,7 @@ class Indexer(nn.Module):
                                                  int(_HIER_EXACT_MB * (1 << 20)),
                                                  block=hier_block))
             _log_hier_geometry(bsz, n, self.head_dim, estrip, hier_block)
+            hier_ids = [] if (_hier._CAND_KERNEL and self.is_candidate_source) else None
             with span("attn.indexer.score"):
                 v, i, blk = _hier.hierarchical_topk_prod(
                     q.astype(mx.float32), index_k, w.astype(mx.float32), lens,
@@ -929,10 +930,12 @@ class Indexer(nn.Module):
                     cand_mask=cmask,
                     cand_src=((self.candidate_topk_blocks, self.candidate_block_size)
                               if self.is_candidate_source else None),
-                    consumer_skip=_HIER_CONSUMER_SKIP)
+                    consumer_skip=_HIER_CONSUMER_SKIP,
+                    cand_ids=(getattr(shared, "candidate_ids", None) if (self.uses_candidates and cmask is not None) else None),
+                    ids_out=hier_ids)
             if self.is_candidate_source:
                 shared.candidates = blk
-                shared.candidate_ids = None          # the hier path does not publish block ids
+                shared.candidate_ids = hier_ids[0] if hier_ids else None   # published only with DSV41_HIER_CAND_KERNEL (the consumer kernel path); otherwise None as before
             valid = mx.isfinite(v) & (i < lens.astype(mx.int32)[None])
             return _finish_rows(mx.where(valid, i + offset, mx.array(-1, mx.int32)),
                                 band, n_full, group)

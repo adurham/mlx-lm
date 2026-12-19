@@ -53,6 +53,10 @@ _GATE_W32 = os.environ.get("DSV41_GATE_W32", "1") == "1"
 #: same downcast; v41's combine_argmax token-id path is NOT affected (only the
 #: weighted-sum partial, never an argmax, is rounded). =0 restores exact fp32.
 _MOE_ALLSUM_BF16 = os.environ.get("DSV41_MOE_ALLSUM_BF16", "1") == "1"
+#: DSV41_MOE_ALLSUM_SPLIT=P (default 1 = off): with the sharded shared expert a PREFILL FFN tail (>= DSV41_MOE_ALLSUM_SPLIT_MIN_ROWS rows) adds the shared expert and all-sums in P row chunks, so the CPU-stream collective
+#: of chunk i overlaps the GPU's shared-expert GEMMs of chunk i+1 (only the last chunk's 1/P of the payload is exposed). Rows are independent in the GEMMs and in the element-wise sum: bit-identical.
+_MOE_ALLSUM_SPLIT = int(os.environ.get("DSV41_MOE_ALLSUM_SPLIT", "1") or 1)
+_MOE_ALLSUM_SPLIT_MIN_ROWS = int(os.environ.get("DSV41_MOE_ALLSUM_SPLIT_MIN_ROWS", "512") or 512)
 logger.info("[DSV41] moe.all_sum payload: %s",
             "bf16 (halved)" if _MOE_ALLSUM_BF16 else "fp32 (exact)")
 
@@ -200,6 +204,14 @@ def _all_sum_tail(y: mx.array, group: mx.distributed.Group | None) -> mx.array:
     if _MOE_ALLSUM_BF16:
         return _coll.all_sum(y.astype(mx.bfloat16), group=group).astype(mx.float32)
     return _coll.all_sum(y, group=group)
+
+
+def _rows_pipelined_tail(y: mx.array, xf: mx.array, shared, group, parts: int) -> mx.array:
+    """``_all_sum_tail(y + shared(xf))`` in ``parts`` contiguous row chunks (y [rows, dim] fp32, xf [rows, dim]), concatenated back."""
+    n = int(y.shape[0])
+    bounds = [(i * n) // parts for i in range(parts + 1)]
+    outs = [_all_sum_tail(y[a:b] + shared(xf[a:b]).astype(mx.float32), group) for a, b in zip(bounds, bounds[1:]) if b > a]
+    return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
 
 
 class ClampedSwiGLU(nn.Module):
@@ -391,7 +403,11 @@ class MoE(nn.Module):
                 _donation.seg("n=%d L%d f5 allsum" % (xf.shape[0], self.layer_id), r)
             return r
 
-        if self.group is not None and self.shared_sharded:
+        if (self.group is not None and self.shared_sharded and not abl and not _bis and _MOE_ALLSUM_SPLIT > 1
+                and xf.shape[0] >= _MOE_ALLSUM_SPLIT_MIN_ROWS):
+            with span("moe.all_sum"):
+                y = _rows_pipelined_tail(y, xf, self.shared_experts, self.group, _MOE_ALLSUM_SPLIT)
+        elif self.group is not None and self.shared_sharded:
             if "shared" not in abl:
                 with span("moe.shared_experts"):
                     y = y + _shared()

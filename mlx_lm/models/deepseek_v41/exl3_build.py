@@ -184,6 +184,22 @@ _ENGRAM_SLICES_SMALL = int(os.environ.get("DSV41_ENGRAM_SLICES_SMALL", "16"))
 _ENGRAM_POOL_WORKERS = int(os.environ.get("DSV41_ENGRAM_POOL_WORKERS", "32") or 32)
 _ADVISE_PREFILL = os.environ.get("DSV41_ENGRAM_ADVISE_PREFILL", "0") == "1"
 _PF_LOG = os.environ.get("DSV41_ENGRAM_PF_LOG", "0") == "1"
+#: DSV41_ENGRAM_NOCACHE=1 (default off): F_NOCACHE on the engram table file descriptors. A buffered 2 KB row read pulls a whole 16 KB page (and the 64 B scale read another one): ~37K rows x 2 x 16 KB = ~1.2 GB of page-ins per
+#: prefill lookup (the measured 0.43-0.47 s read = ~2.6 GB/s); with F_NOCACHE the reads are device-block sized (no page-in amplification, no page-cache pollution on a lane that has no free memory).
+_NOCACHE = os.environ.get("DSV41_ENGRAM_NOCACHE", "0") == "1"
+_NOCACHE_DONE: set = set()
+
+
+def _set_nocache(fd: int) -> None:
+    if not _NOCACHE or fd in _NOCACHE_DONE:
+        return
+    _NOCACHE_DONE.add(fd)
+    try:
+        import fcntl
+
+        fcntl.fcntl(fd, 48, 1)                         # F_NOCACHE (macOS sys/fcntl.h); other platforms reject it and keep buffered reads
+    except Exception:  # noqa: BLE001
+        pass
 
 
 #: DSV41_ENGRAM_ADVISE=0 disables the advise + serial-pread read below. A decode-sized lookup (~100 unique rows) of the FIRST engram table (needed ~1 ms after its prefetch, so the read latency is
@@ -544,7 +560,9 @@ class LazyEngramTable(nn.Module):
     def _loc(self, name: str):
         sh = self._ck._shard(name)
         ent = sh.header[name]
-        return sh._open(), sh.base + ent["data_offsets"][0], ent["shape"][1]
+        fd = sh._open()
+        _set_nocache(fd)
+        return fd, sh.base + ent["data_offsets"][0], ent["shape"][1]
 
     def _read(self, uniq: np.ndarray):
         fw, bw, ww = self._loc(self._w)

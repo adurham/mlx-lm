@@ -165,6 +165,11 @@ _FUSED_ROWS = max(16, env_depth("DSV41_HIER_FUSED_ROWS", 64))
 # top-k behind a blocking evaluation. Same fp32 arithmetic, different summation order (relative ~1e-7): the selection only differs at exact ties.
 _EXACT_KERNEL = env_depth("DSV41_HIER_EXACT_KERNEL", 0) > 0
 
+# Consumer kernel (DSV41_HIER_CAND_KERNEL=1, default OFF; needs the same Metal kernel): a consumer layer (24..36) scores ALL 2048 x 8 candidate columns of each row exactly (fp32, one dispatch, gathered from the
+# bf16 pool) and takes the top-k of those directly, instead of the bf16 coarse pass over the gathered candidate blocks (~105 ms per layer, gather-bound) + top-blocks + exact re-score. Candidate-source layers publish
+# their block ids next to the mask. The selected set is the exact top-k within the candidate blocks (what the staged pipeline recovers by construction), computed in fp32 end to end.
+_CAND_KERNEL = env_depth("DSV41_HIER_CAND_KERNEL", 0) > 0
+
 # Real-data capture (DSV41_DUMP_INDEXER_DIR=/path, diagnostic, default OFF, never set in production): the first DSV41_DUMP_INDEXER_MAX_CALLS (4) full-pool SOURCE-layer calls (no candidate mask, at least
 # DSV41_DUMP_INDEXER_MIN_ROWS (512) rows and DSV41_DUMP_INDEXER_MIN_KEYS (200000) keys, i.e. the deep delta prefill's L02/L08/L14/L20) write their real inputs and the production selection to
 # <dir>/src<i>_n<rows>_nb<keys>_pid<pid>.npz (q32 fp32 [1,n,h,d], index_k bf16 [1,nb,d], w32 [1,n,h], lens [n,1], top_v / top_i [1,n,k], meta [k, block, overfetch]) for offline recall and
@@ -537,7 +542,7 @@ def top_blocks(block_maxima: mx.array, k_blocks: int,
 
 def candidate_mask_from_block_maxima(block_maxima: mx.array, lens: mx.array,
                                      topk_blocks: int,
-                                     block_size: int) -> mx.array:
+                                     block_size: int, ids_out: list | None = None) -> mx.array:
     """Layer-20 candidate mask, derived from the SAME coarse maxima buffer.
 
     This is the fused form of :func:`indexer.select_candidate_blocks`: instead
@@ -568,6 +573,8 @@ def candidate_mask_from_block_maxima(block_maxima: mx.array, lens: mx.array,
     top_val = mx.take_along_axis(blocks, top_idx, axis=-1)
     keep = mx.zeros(blocks.shape, dtype=mx.bool_)
     keep = mx.put_along_axis(keep, top_idx, top_val > NEG_INF, axis=-1)
+    if ids_out is not None:                                      # the same (ids, valid) pair indexer.select_candidate_blocks publishes for the candidate-gather consumers
+        ids_out.append((top_idx.astype(mx.int32), top_val > NEG_INF))
     return mx.repeat(keep, block, axis=-1)[..., :width]
 
 
@@ -700,13 +707,46 @@ def hierarchical_topk(q32: mx.array, index_k: mx.array, w32: mx.array,
 # --------------------------------------------------------------------------
 # 5. production integration entry point (M2)
 # --------------------------------------------------------------------------
+def _consumer_topk_kernel(q32: mx.array, index_k: mx.array, w32: mx.array, lens: mx.array, cand_ids, k: int, block: int):
+    """Exact top-k among the candidate blocks' columns in one gathered-kernel dispatch. ``cand_ids`` = (ids [1, n, K] int32, valid [1, n, K] bool) from the candidate source."""
+    from . import indexer_exact_kernel as _EK
+
+    ids, valid = cand_ids
+    _b, n, _h, _d = q32.shape
+    nb = index_k.shape[1]
+    kk = min(max(0, int(k)), nb)
+    block = max(1, int(block))
+    kc = ids.shape[-1]
+    gcols = (ids[0][..., None] * block + mx.arange(block, dtype=mx.int32)).reshape(n, kc * block)    # [n, C]
+    safe = mx.minimum(mx.maximum(gcols, 0), nb - 1)
+    s = _EK.scores_gathered(q32[0], w32[0], mx.squeeze(index_k, axis=0), safe)                      # [n, C] fp32
+    vis = (gcols < lens) & (gcols < nb) & mx.repeat(valid[0], block, axis=-1)
+    s = mx.where(vis, s, NEG_INF)
+    part = mx.argpartition(-s, kk - 1, axis=-1)[..., :kk]
+    best_v = mx.take_along_axis(s, part, axis=-1)
+    best_i = mx.take_along_axis(gcols, part, axis=-1)
+    order = mx.argsort(best_i, axis=-1)
+    return mx.take_along_axis(best_v, order, axis=-1)[None], mx.take_along_axis(best_i, order, axis=-1)[None]
+
+
+def _cand_kernel_ok(q32: mx.array, index_k: mx.array, cand_ids, k: int, block: int) -> bool:
+    from . import indexer_exact_kernel as _EK
+
+    if cand_ids is None:
+        return False
+    bsz, n, h, d = q32.shape
+    kk = min(max(0, int(k)), index_k.shape[1])
+    return bool(bsz == 1 and n > 0 and _EK.supported(h, d, q32.dtype, index_k.dtype) and cand_ids[0].shape[-1] * max(1, int(block)) >= max(kk, 1))
+
+
 def hierarchical_topk_prod(q32: mx.array, index_k: mx.array, w32: mx.array,
                            lens: mx.array, k: int, block: int, coarse_strip: int,
                            exact_strip: int, overfetch: int,
                            coarse_dtype=mx.bfloat16, *,
                            cand_mask: mx.array | None = None,
                            cand_src: tuple[int, int] | None = None,
-                           consumer_skip: bool = True):
+                           consumer_skip: bool = True,
+                           cand_ids=None, ids_out: list | None = None):
     """The single coarse sweep, then top-blocks, exact re-score, and (if this
     layer is the candidate source) candidate-mask publishing — fused.
 
@@ -743,6 +783,10 @@ def hierarchical_topk_prod(q32: mx.array, index_k: mx.array, w32: mx.array,
     block = max(1, int(block))
     nb_blocks = -(-nb // block)
 
+    if _CAND_KERNEL and cand_mask is not None and cand_src is None and _cand_kernel_ok(q32, index_k, cand_ids, kk, block):
+        top_v, top_i = _consumer_topk_kernel(q32, index_k, w32, lens, cand_ids, kk, block)
+        return top_v, top_i, None
+
     # ONE coarse sweep (bf16, stripped) -> [b, n, nb_blocks] fp32 maxima.
     # Never allocates [b, n, nb]; the resident buffer is nb/block-wide.
     if cand_mask is not None and consumer_skip:
@@ -764,7 +808,7 @@ def hierarchical_topk_prod(q32: mx.array, index_k: mx.array, w32: mx.array,
     # must pass block == candidate_block_size when this layer is the source.
     mask = None
     if cand_src is not None:
-        mask = candidate_mask_from_block_maxima(bm, lens, cand_src[0], block)
+        mask = candidate_mask_from_block_maxima(bm, lens, cand_src[0], block, ids_out)
         mask = mask[:, :, :nb]          # production mask width is exactly nb
 
     # Exact top-k: top-(k+overfetch) blocks by coarse max, then a streamed fp32

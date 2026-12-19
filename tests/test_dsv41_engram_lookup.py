@@ -272,6 +272,19 @@ class PrefillRead(EngramLookup):
             self.assertIn("wait_ms=", out)
             self.assertIn("read_ms=", out)
 
+    def test_nocache_flag_never_changes_the_values(self):
+        ids = self._ids()
+        save = (B._NOCACHE, set(B._NOCACHE_DONE))
+        try:
+            B._NOCACHE = True
+            B._NOCACHE_DONE.clear()
+            self.tbl.prefetch(ids)
+            np.testing.assert_array_equal(np.array(self.tbl(ids)), self._expect(ids))
+            self.assertIn(self.fd, B._NOCACHE_DONE)                       # applied once per descriptor (rejected silently off macOS)
+        finally:
+            B._NOCACHE, = (save[0],)
+            B._NOCACHE_DONE.clear(); B._NOCACHE_DONE.update(save[1])
+
     def test_log_is_silent_by_default_and_for_decode_sized_lookups(self):
         B._PF_LOG = False
         err = io.StringIO()
