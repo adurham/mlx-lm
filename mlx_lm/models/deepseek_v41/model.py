@@ -33,6 +33,7 @@ from .hyper_connections import hc_mixes, hc_post, hc_pre, make_identity_pre_mix
 from .layers import RMSNorm
 from . import donation_probe as _donation
 from . import moe as _moe
+from . import subprof as _sp
 from .moe import MoE
 from .hc_fused import hc_expand, mixes_and_collapse
 from ...profiler import span
@@ -387,6 +388,7 @@ class Model(nn.Module):
             engram_mask = mx.array(~img)
         tap_ids = set(self.args.dspark_target_layer_ids) if return_taps else set()
         taps = {}
+        _sp.fence(0, "pre", n, h)                    # split2 profile: embed + engram hashing/prefetch issue (inert without a profiler hook)
         # Prefill fence (prefill.py): during a multi-row forward, commit the
         # chunk every ``_fence_every`` layers. Same ops, same dtypes -- only the
         # command-buffer boundaries move, so results are bit-identical to an
@@ -405,6 +407,7 @@ class Model(nn.Module):
                 h_in = h
                 h = layer.engram(h, hashes[:, :, layer.engram.layer_hash_index],
                                  engram_mask)
+                _sp.fence(layer.layer_id, "engr", n, h)     # split2 profile: the engram layer's lookup wait + GPU work
                 if _donation.LAYERS and n <= 16:      # DIAGNOSTIC: is the big temporary inside the engram call or in the rest of the layer?
                     _donation.seg("n=%d L%d engram" % (n, layer.layer_id), h)
                 if chain_next:
@@ -485,6 +488,7 @@ class Model(nn.Module):
             logits = self.head(h.astype(mx.float32))   # fp32 logits, as the reference
             if _moe._ACTIVE_POLICY is not None and "dup_head" in _moe._ACTIVE_POLICY.ablate and n <= 16:       # PROFILING ONLY
                 logits = logits + 0.0 * self.head(h.astype(mx.float32))
+        _sp.fence(0, "head", n, logits)                 # split2 profile: final collapse + norm + head
         cache.offset = start_pos + n
         if lp is not None:
             return (logits, taps, lp) if return_taps else (logits, lp)
