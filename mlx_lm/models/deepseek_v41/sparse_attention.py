@@ -72,6 +72,7 @@ import os
 import mlx.core as mx
 
 from . import sparse_fused as _fused
+from . import sparse_prefill as _spf
 from ._gates import _FENCE_MIN_ROWS
 from .lagged_eval import Lag, env_depth
 from .layers import pos_memo
@@ -166,6 +167,9 @@ _DECODE_COLSPLIT = os.environ.get("DSV41_SPARSE_DECODE_COLSPLIT", "1") == "1"
 #: DSV41_SPARSE_FUSED_DECODE=1: decode / verify calls (m <= _FENCE_MIN_ROWS rows, batch 1, bf16, head_dim 512) run the two fused Metal kernels of ``sparse_fused`` instead of the
 #: gather + where + two tiny GEMMs + ~8 softmax kernels (~130 us -> ~25 us per layer). Same rounding points as the reference; only fp32 summation order differs.
 _FUSED_DECODE = os.environ.get("DSV41_SPARSE_FUSED_DECODE", "0") == "1"
+#: DSV41_SPARSE_PREFILL_KERNEL=1: prefill calls (m > _FENCE_MIN_ROWS rows, batch 1, bf16, head_dim 512, <= 32 heads) run the two MMA kernels of ``sparse_prefill`` (gather straight into threadgroup memory,
+#: no [rows, k, 512] gather tensor, no per-query-tile host fences) instead of the tiled MLX path. Same rounding points as the tiled path; only the fp32 summation order differs.
+_PREFILL_KERNEL = os.environ.get("DSV41_SPARSE_PREFILL_KERNEL", "0") == "1"
 # Async per-tile fence (workstream C3, 2026-10-06). OFF by default = the
 # blocking per-tile ``mx.eval`` documented above (``qtile``). When ON the
 # per-tile fence becomes ``mx.async_eval`` -- the tile is queued without a host
@@ -435,6 +439,8 @@ def sparse_attn(q: mx.array, kv: mx.array, attn_sink: mx.array, topk_idxs: mx.ar
             return _fused.fused_decode(q, kv, attn_sink, topk_idxs, softmax_scale, kv2=kv2,
                                        split=split_i if kv2 is not None else None)
         _fused.note_unsupported(q, kv, kv2, topk_idxs)
+    if _PREFILL_KERNEL and m > _FENCE_MIN_ROWS and _spf.supported(q, kv, kv2, topk_idxs):
+        return _spf.sparse_attn_prefill(q, kv, attn_sink, topk_idxs, softmax_scale, kv2=kv2, split=split_i if kv2 is not None else None)
     qt, kt = plan_tiles(h, d, kdim, chunk, wdtype)
     # The fence bounds prefill memory (many query tiles live at once). A decode
     # or verify call (m <= _FENCE_MIN_ROWS, one small tile) has nothing to bound,
