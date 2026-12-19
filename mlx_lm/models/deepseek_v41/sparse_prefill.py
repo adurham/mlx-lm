@@ -30,8 +30,11 @@ _D = 512
 _ROWS = 256                   # query rows per launch pair: the fp32 logits buffer [_ROWS, heads, K] stays small enough for the system-level cache
 
 # kernel configurations: logits (kc keys per threadgroup, dc dims per stage), pv (kcb keys per stage, sw output dims per threadgroup)
-_CFG_A = dict(kc=64, dc=128, abl="", pf=0)
-_CFG_B = dict(kcb=64, sw=128, abl="", pf=0)
+# Studio sweep (M4 Max, 1826 rows, 245.6K pool, K = 640): logits 5.6 -> 3.9 ms (32-key x 32-dim stages), pv 9.5 -> 4.9 ms (32-key stages, 8 simdgroups): fewer threadgroup bytes per group = more groups resident per core.
+_DEF_A = dict(kc=32, dc=32, abl="", pf=0, sgn=4)
+_DEF_B = dict(kcb=32, sw=128, abl="", pf=0, sgn=8)
+_CFG_A = dict(_DEF_A)
+_CFG_B = dict(_DEF_B)
 
 _HEADER = "#include <metal_simdgroup_matrix>\n#include <metal_stdlib>\nusing namespace metal;\n"
 
@@ -42,11 +45,11 @@ def configure(logits: dict | None = None, pv: dict | None = None, rows: int | No
     global _ROWS
     if logits is not None:
         _CFG_A.clear()
-        _CFG_A.update(dict(kc=64, dc=128, abl="", pf=0))
+        _CFG_A.update(_DEF_A)
         _CFG_A.update(logits)
     if pv is not None:
         _CFG_B.clear()
-        _CFG_B.update(dict(kcb=64, sw=128, abl="", pf=0))
+        _CFG_B.update(_DEF_B)
         _CFG_B.update(pv)
     if rows is not None:
         _ROWS = int(rows)
@@ -73,7 +76,7 @@ def supported(q: mx.array, kv: mx.array, kv2: mx.array | None, idx: mx.array) ->
     return idx.dtype in (mx.int32, mx.int64, mx.uint32) and tuple(idx.shape[:2]) == (1, m)
 
 
-def _logits_source(h: int, k: int, kc: int, dc: int, abl: str, pf: int) -> str:
+def _logits_source(h: int, k: int, kc: int, dc: int, abl: str, pf: int, sgn: int) -> str:
     nch = (k + kc - 1) // kc
     gather = "false" if "nogather" in abl else "true"
     mmas = "false" if "nommas" in abl else "true"
@@ -88,7 +91,9 @@ def _logits_source(h: int, k: int, kc: int, dc: int, abl: str, pf: int) -> str:
     constexpr uint PARTS = DC / 8;
     constexpr uint KK = DC / 8;
     constexpr uint LD = DC + 8;
-    constexpr uint KBS = KC / 32;
+    constexpr uint SGN = {sgn};
+    constexpr uint TPG = 32 * SGN;
+    constexpr uint KBS = KC / (8 * SGN);
     constexpr bool DO_GATHER = {gather};
     constexpr bool DO_MMA = {mmas};
     threadgroup bfloat16_t ks[KC * LD];
@@ -104,7 +109,7 @@ def _logits_source(h: int, k: int, kc: int, dc: int, abl: str, pf: int) -> str:
     const int n2 = int(splitv[1]);
     const float scl = scale[0];
     const float NEG_INF = as_type<float>(0xFF800000u);
-    for (uint j = t; j < KC; j += 128) {{
+    for (uint j = t; j < KC; j += TPG) {{
         const uint key = chunk * KC + j;
         ridx[j] = key < K ? idx[i * K + key] : -1;
     }}
@@ -116,7 +121,7 @@ def _logits_source(h: int, k: int, kc: int, dc: int, abl: str, pf: int) -> str:
         for (uint kb = 0; kb < KBS; kb++) C[hb][kb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }}
     for (uint dc = 0; dc < NDC; dc++) {{
-        for (uint e = t; e < KC * PARTS; e += 128) {{
+        for (uint e = t; e < KC * PARTS; e += TPG) {{
             const uint key = e / PARTS;
             const uint part = e % PARTS;
             const int r = ridx[key];
@@ -127,7 +132,7 @@ def _logits_source(h: int, k: int, kc: int, dc: int, abl: str, pf: int) -> str:
             }}
             *((threadgroup uint4*)(ks + key * LD + part * 8)) = w;
         }}
-        for (uint e = t; e < H * PARTS; e += 128) {{
+        for (uint e = t; e < H * PARTS; e += TPG) {{
             const uint hh = e / PARTS;
             const uint part = e % PARTS;
             *((threadgroup uint4*)(qs + hh * LD + part * 8)) = *((const device uint4*)(q + ((ulong)i * H + hh) * 512 + dc * DC + part * 8));
@@ -173,7 +178,7 @@ def _logits_source(h: int, k: int, kc: int, dc: int, abl: str, pf: int) -> str:
     """
 
 
-def _pv_source(h: int, k: int, kcb: int, sw: int, abl: str, pf: int) -> str:
+def _pv_source(h: int, k: int, kcb: int, sw: int, abl: str, pf: int, sgn: int) -> str:
     nch = (k + kcb - 1) // kcb
     gather = "false" if "nogather" in abl else "true"
     mmas = "false" if "nommas" in abl else "true"
@@ -186,7 +191,9 @@ def _pv_source(h: int, k: int, kcb: int, sw: int, abl: str, pf: int) -> str:
     constexpr uint SW = {sw};
     constexpr uint NSLAB = {_D // sw};
     constexpr uint PARTS = SW / 8;
-    constexpr uint DBS = SW / 32;
+    constexpr uint SGN = {sgn};
+    constexpr uint TPG = 32 * SGN;
+    constexpr uint DBS = SW / (8 * SGN);
     constexpr uint LD = SW + 8;
     constexpr uint PLD = KCB + 8;
     constexpr bool DO_GATHER = {gather};
@@ -205,9 +212,9 @@ def _pv_source(h: int, k: int, kcb: int, sw: int, abl: str, pf: int) -> str:
     const int split = int(splitv[0]);
     const int n2 = int(splitv[1]);
     const float NEG_INF = as_type<float>(0xFF800000u);
-    for (uint j = t; j < NCH * KCB; j += 128) ridx[j] = j < K ? idx[i * K + j] : -1;
+    for (uint j = t; j < NCH * KCB; j += TPG) ridx[j] = j < K ? idx[i * K + j] : -1;
     // softmax statistics: each simdgroup owns H / 4 heads
-    for (uint hh = sg; hh < H; hh += 4) {{
+    for (uint hh = sg; hh < H; hh += SGN) {{
         const device float* lgr = lg + ((ulong)i * H + hh) * K;
         float mxv = NEG_INF;
         for (uint j = lane; j < K; j += 32) mxv = max(mxv, lgr[j]);
@@ -230,7 +237,7 @@ def _pv_source(h: int, k: int, kcb: int, sw: int, abl: str, pf: int) -> str:
         for (uint db = 0; db < DBS; db++) C[hb][db] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }}
     for (uint c = 0; c < NCH; c++) {{
-        for (uint e = t; e < KCB * PARTS; e += 128) {{
+        for (uint e = t; e < KCB * PARTS; e += TPG) {{
             const uint key = e / PARTS;
             const uint part = e % PARTS;
             const int r = ridx[c * KCB + key];
@@ -241,7 +248,7 @@ def _pv_source(h: int, k: int, kcb: int, sw: int, abl: str, pf: int) -> str:
             }}
             *((threadgroup uint4*)(vs + key * LD + part * 8)) = w;
         }}
-        for (uint e = t; e < H * KCB; e += 128) {{
+        for (uint e = t; e < H * KCB; e += TPG) {{
             const uint hh = e / KCB;
             const uint kj = e % KCB;
             const uint key = c * KCB + kj;
@@ -287,16 +294,16 @@ def _pv_source(h: int, k: int, kcb: int, sw: int, abl: str, pf: int) -> str:
 
 def _kernels(h: int, k: int):
     a, b = _CFG_A, _CFG_B
-    key = (h, k, a["kc"], a["dc"], a["abl"], a["pf"], b["kcb"], b["sw"], b["abl"], b["pf"])
+    key = (h, k, a["kc"], a["dc"], a["abl"], a["pf"], a["sgn"], b["kcb"], b["sw"], b["abl"], b["pf"], b["sgn"])
     ker = _KERNELS.get(key)
     if ker is None:
         tag = "_".join(str(x) for x in key).replace("-", "m")
         k1 = mx.fast.metal_kernel(
             name=f"dsv41_spf_logits_{tag}", input_names=["q", "kv", "kv2", "idx", "scale", "splitv"], output_names=["lg"],
-            source=_logits_source(h, k, a["kc"], a["dc"], a["abl"], a["pf"]), header=_HEADER, ensure_row_contiguous=False)
+            source=_logits_source(h, k, a["kc"], a["dc"], a["abl"], a["pf"], a["sgn"]), header=_HEADER, ensure_row_contiguous=False)
         k2 = mx.fast.metal_kernel(
             name=f"dsv41_spf_pv_{tag}", input_names=["lg", "kv", "kv2", "idx", "sink", "splitv"], output_names=["out"],
-            source=_pv_source(h, k, b["kcb"], b["sw"], b["abl"], b["pf"]), header=_HEADER, ensure_row_contiguous=False)
+            source=_pv_source(h, k, b["kcb"], b["sw"], b["abl"], b["pf"], b["sgn"]), header=_HEADER, ensure_row_contiguous=False)
         ker = _KERNELS[key] = (k1, k2)
     return ker
 
@@ -319,7 +326,7 @@ def run_logits(c: dict, r0: int, r1: int) -> mx.array:
     n = r1 - r0
     nch = (c["k"] + _CFG_A["kc"] - 1) // _CFG_A["kc"]
     (lg,) = k1(inputs=[c["q3"][r0:r1], c["kv_2d"], c["kv2_2d"], c["idx32"][r0:r1], c["scl"], c["splitv"]],
-               grid=(n * nch * 128, 1, 1), threadgroup=(128, 1, 1), output_shapes=[(n, c["h"], c["k"])], output_dtypes=[mx.float32])
+               grid=(n * nch * 32 * _CFG_A["sgn"], 1, 1), threadgroup=(32 * _CFG_A["sgn"], 1, 1), output_shapes=[(n, c["h"], c["k"])], output_dtypes=[mx.float32])
     return lg
 
 
@@ -329,7 +336,7 @@ def run_pv(c: dict, lg: mx.array, r0: int, r1: int) -> mx.array:
     n = r1 - r0
     nslab = _D // _CFG_B["sw"]
     (o,) = k2(inputs=[lg, c["kv_2d"], c["kv2_2d"], c["idx32"][r0:r1], c["sk"], c["splitv"]],
-              grid=(n * nslab * 128, 1, 1), threadgroup=(128, 1, 1), output_shapes=[(n, c["h"], _D)], output_dtypes=[mx.bfloat16])
+              grid=(n * nslab * 32 * _CFG_B["sgn"], 1, 1), threadgroup=(32 * _CFG_B["sgn"], 1, 1), output_shapes=[(n, c["h"], _D)], output_dtypes=[mx.bfloat16])
     return o
 
 
