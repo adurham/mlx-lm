@@ -150,6 +150,13 @@ LAG_COARSE = env_depth("DSV41_LAG_COARSE", 0)    # coarse_block_scores: one [b, 
 LAG_CAND = env_depth("DSV41_LAG_CAND", 0)        # coarse_block_scores_candidates (consumer layers)
 LAG_EXACT = env_depth("DSV41_LAG_EXACT", 0)      # exact_rescore_streaming: [b, n, c, d] key gather per strip (small, tolerates a deeper lag)
 
+# Fused coarse scoring (DSV41_HIER_FUSED_COARSE=1, default OFF): the SOURCE layers' full-width coarse pass through ``indexer_fused.scores`` (one Metal kernel: q.k -> relu -> *w -> head sum in registers,
+# only the [rows, nb] scores are written) instead of einsum + relu + *w + sum over [n, h, strip] intermediates. Studio bench, n=913 rows x 122.8K keys: prod 148 ms (6.2 TFLOPS), fused 75 ms (12.2).
+# NOT bit-identical to the bf16 chain: the kernel accumulates the head sum in fp32 (closer to the exact fp32 score the exact pass computes; max rel diff 3.8e-3 = bf16 rounding of the old chain), so a
+# block near the k+overfetch boundary can rank differently. Rows go through the one 64-row launch shape (the last chunk is zero-padded: one kernel variant, one JIT compile).
+_FUSED_COARSE = env_depth("DSV41_HIER_FUSED_COARSE", 0) > 0
+_FUSED_ROWS = max(16, env_depth("DSV41_HIER_FUSED_ROWS", 64))
+
 # --- prototype knobs (see "M2 knobs" above) ---------------------------------
 HIER_BLOCK = 8            # columns per coarse block (== candidate_block_size)
 HIER_STRIP = 4096         # columns per coarse strip (rounded down to a block multiple)
@@ -256,6 +263,9 @@ def coarse_block_scores(q32: mx.array, index_k: mx.array, w32: mx.array,
     st = max(block, (int(strip) // block) * block)
     nb_blocks = -(-nb // block)
 
+    if _FUSED_COARSE and col_mask is None and _fused_coarse_ok(q32, index_k, dtype):
+        return _coarse_block_scores_fused(q32, index_k, lens, w32, block)
+
     block_maxima = mx.full((bsz, n, nb_blocks), NEG_INF, dtype=mx.float32)
     qc = q32.astype(dtype)
     wc = w32.astype(dtype)
@@ -284,6 +294,55 @@ def coarse_block_scores(q32: mx.array, index_k: mx.array, w32: mx.array,
     lag.drain()
     mx.eval(block_maxima)
     return block_maxima
+
+
+def _fused_coarse_ok(q32: mx.array, index_k: mx.array, dtype) -> bool:
+    """The shapes / dtypes the fused kernel is written for (32 index heads x 128 dims, bf16 keys, one batch row, a prefill-sized band); anything else keeps the reference strips."""
+    from . import indexer_fused as _F
+
+    bsz, n, h, d = q32.shape
+    return bool(bsz == 1 and n > 16 and h == _F._H and d == _F._D and index_k.dtype == mx.bfloat16 and dtype == mx.bfloat16 and _F.available())
+
+
+def _blockmax_masked(s: mx.array, lens_rows: mx.array, cols: mx.array, block: int) -> mx.array:
+    """[rows, nb] fp32 scores -> [rows, ceil(nb/block)] block maxima, columns >= each row's visible length masked to -inf (a block with no visible column stays -inf)."""
+    s = mx.where(cols[None, :] < lens_rows, s, NEG_INF)
+    nb = s.shape[-1]
+    nt = -(-nb // block)
+    pad = nt * block - nb
+    if pad:
+        s = mx.concatenate([s, mx.full((s.shape[0], pad), NEG_INF, dtype=s.dtype)], axis=-1)
+    return s.reshape(s.shape[0], nt, block).max(axis=-1)
+
+
+def _coarse_block_scores_fused(q32: mx.array, index_k: mx.array, lens: mx.array, w32: mx.array, block: int) -> mx.array:
+    """:func:`coarse_block_scores` for a source layer (no column mask) through the fused score kernel; returns ``[1, n, ceil(nb/block)]`` fp32 block maxima like the strip loop."""
+    from . import indexer_fused as _F
+
+    _b, n, h, d = q32.shape
+    nb = index_k.shape[1]
+    nb_blocks = -(-nb // block)
+    qb = q32[0].astype(mx.bfloat16)                                  # [n, h, d]; q is fp4 fake-quantized, so exact in bf16
+    wf = w32[0].astype(mx.bfloat16).astype(mx.float32)               # the strip loop scores with bf16-rounded weights
+    keys = mx.squeeze(index_k, axis=0)                               # [nb, d] VIEW (index_k[0] of a lazy pool slice would copy the pool)
+    cols = mx.arange(nb, dtype=mx.int32)
+    R = _FUSED_ROWS
+    lag = Lag(LAG_COARSE)
+    parts = []
+    for r0 in range(0, n, R):
+        r1 = min(r0 + R, n)
+        rows = r1 - r0
+        qr, wr = qb[r0:r1], wf[r0:r1]
+        if rows < R:                                                  # one launch shape: zero rows score 0 and are sliced off below
+            qr = mx.concatenate([qr, mx.zeros((R - rows, h, d), dtype=qr.dtype)], axis=0)
+            wr = mx.concatenate([wr, mx.zeros((R - rows, h), dtype=wr.dtype)], axis=0)
+        s = _F.scores(qr, keys, wr)[:rows]                           # [rows, nb] fp32
+        bm = _blockmax_masked(s, lens[r0:r1], cols, block)           # [rows, nb_blocks]
+        lag.step(bm)
+        parts.append(bm)
+    lag.drain()
+    out = mx.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+    return out.reshape(1, n, nb_blocks)
 
 
 _BLOCK_ANY_STRIP = 16384   # mask columns reduced per step (bounds the bool copy)

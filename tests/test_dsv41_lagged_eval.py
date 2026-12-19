@@ -240,3 +240,36 @@ def test_compiled_score_bit_identical(monkeypatch):
         mx.eval(bm)
         got[on] = np.array(bm)
     _same(got[False], got[True], "coarse pass compile on/off")
+
+
+# ------------------------------------------- fused coarse scoring (plumbing)
+def test_fused_coarse_plumbing_matches_the_strip_loop(monkeypatch):
+    """The fused coarse path's row chunking, zero padding of the last chunk, causal masking, tail block and block max, with the Metal kernel replaced by an fp32 reference expression (the kernel
+    itself is exercised on a Studio by depth/idx_prefill_bench.py and the lane A/B). Same visible columns, same finite pattern, scores within bf16 rounding, same top blocks."""
+    from mlx_lm.models.deepseek_v41 import indexer_fused as F
+
+    def ref_scores(q, k, w):                                        # q [N,H,D] bf16, k [NB,D] bf16, w [N,H] fp32 -> [N,NB] fp32
+        s = mx.einsum("nhd,td->nht", q.astype(mx.float32), k.astype(mx.float32))
+        return mx.sum(mx.maximum(s, 0.0) * w.astype(mx.float32)[:, :, None], axis=1)
+
+    monkeypatch.setattr(F, "scores", ref_scores)
+    monkeypatch.setattr(F, "available", lambda: True)
+    monkeypatch.setattr(H, "_FUSED_ROWS", 16)
+    n, nb, h, d = 40, 1003, 32, 128                                 # 40 rows = 2 full chunks + a padded one; 1003 keys = a partial tail block
+    q, k, w = _inputs(9, n=n, nb=nb, h=h, d=d)
+    lens = (mx.arange(n)[:, None] + (nb - n + 1)).astype(mx.int32)  # causal band at the end of the pool: row r sees nb - n + r + 1 keys
+    got = {}
+    for on in (False, True):
+        monkeypatch.setattr(H, "_FUSED_COARSE", on)
+        bm = H.coarse_block_scores(q, k, w, lens, block=8, strip=256)
+        mx.eval(bm)
+        got[on] = np.array(bm)
+    a, b = got[False], got[True]
+    assert a.shape == b.shape == (1, n, -(-nb // 8))
+    assert np.array_equal(np.isfinite(a), np.isfinite(b)), "visibility pattern differs"
+    fin = np.isfinite(a)
+    assert np.allclose(a[fin], b[fin], rtol=2e-2, atol=2e-2 * float(np.abs(a[fin]).max()))     # bf16 chain vs fp32: mixed-sign weights cancel, so the error scales with the largest term
+    ta = np.array(H.top_blocks(mx.array(a), 64, block_size=8))
+    tb = np.array(H.top_blocks(mx.array(b), 64, block_size=8))
+    same_rows = float(np.mean([set(x) == set(y) for x, y in zip(ta[0], tb[0])]))
+    assert same_rows >= 0.9, "top-64 block sets differ on %.0f%% of rows" % (100 * (1 - same_rows))
