@@ -264,6 +264,7 @@ class Attention(nn.Module):
                     # (bench/next18_capture.py's capture hook, installed by the
                     # supported DSV41_NEXT18_CAPTURE path) even with the flag OFF.
                     band = query_band(n, self.group)
+                    _sp.CUR[0] = self.layer_id
                     with span("attn.indexer"):
                         if "indexer" in abl:
                             cidx = mx.zeros((bsz, n, self.indexer.topk), dtype=mx.int32) if hasattr(self.indexer, "topk") else mx.zeros((bsz, n, 512), dtype=mx.int32)

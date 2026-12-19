@@ -7,6 +7,7 @@ hook the cost is one global read per call; the forward is never altered (the eva
 import mlx.core as mx
 
 HOOK = None
+CUR = [-1]                            # layer id of the attention call in flight (set by Attention.__call__), for fences inside modules that do not know their layer (the hierarchical indexer)
 
 
 def set_hook(fn) -> None:

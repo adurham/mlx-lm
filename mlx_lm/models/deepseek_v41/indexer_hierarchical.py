@@ -141,6 +141,8 @@ import sys
 
 import mlx.core as mx
 
+from . import subprof as _sp
+from . import topk_select as _TK
 from .lagged_eval import Lag, env_depth
 
 NEG_INF = float("-inf")
@@ -179,6 +181,18 @@ _DUMP_MIN_ROWS = int(os.environ.get("DSV41_DUMP_INDEXER_MIN_ROWS", "512") or 512
 _DUMP_MIN_KEYS = int(os.environ.get("DSV41_DUMP_INDEXER_MIN_KEYS", "200000") or 200000)
 _DUMP_MAX_CALLS = int(os.environ.get("DSV41_DUMP_INDEXER_MAX_CALLS", "4") or 4)
 _dump_calls = [0]
+
+
+#: DSV41_TOPK_KERNEL=1 (default OFF): the wide top-k selections of the indexer (top blocks, candidate blocks, the exact stage's top-k) run in the radix-select kernel of ``topk_select`` instead of
+#: ``mx.argpartition`` (+ ``mx.sort``). Same sets except exact ties at the k-th value (kernel: lowest positions first); positions come out ascending, so the sort after it disappears.
+_TOPK_KERNEL = os.environ.get("DSV41_TOPK_KERNEL", "0") == "1"
+
+
+def _topk_pos(x: mx.array, k: int) -> mx.array | None:
+    """Positions of the k largest values of the last axis, ascending, through the radix kernel; ``None`` when the flag is off or the shape is not supported (callers keep argpartition)."""
+    if _TOPK_KERNEL and x.dtype == mx.float32 and x.ndim >= 2 and _TK.supported(x, k):
+        return _TK.topk_positions(x, k)
+    return None
 
 
 def _maybe_dump(q32, index_k, w32, lens, top_v, top_i, cand_mask, k, block, overfetch):
@@ -536,6 +550,9 @@ def top_blocks(block_maxima: mx.array, k_blocks: int,
     if k_blocks <= 0 or nb_blocks == 0:
         return mx.zeros((*block_maxima.shape[:-1], 0), dtype=mx.int32)
     kb = min(int(k_blocks), nb_blocks)
+    fast = _topk_pos(block_maxima, kb)
+    if fast is not None:
+        return fast
     idx = mx.argpartition(-block_maxima, kb - 1, axis=-1)[..., :kb].astype(mx.int32)
     return mx.sort(idx, axis=-1)
 
@@ -569,7 +586,9 @@ def candidate_mask_from_block_maxima(block_maxima: mx.array, lens: mx.array,
     blocks = mx.where(pin[None], POS_INF, block_maxima)
 
     k = min(int(topk_blocks), nb_blocks)
-    top_idx = mx.argpartition(-blocks, k - 1, axis=-1)[..., :k]
+    top_idx = _topk_pos(blocks, k)
+    if top_idx is None:
+        top_idx = mx.argpartition(-blocks, k - 1, axis=-1)[..., :k]
     top_val = mx.take_along_axis(blocks, top_idx, axis=-1)
     keep = mx.zeros(blocks.shape, dtype=mx.bool_)
     keep = mx.put_along_axis(keep, top_idx, top_val > NEG_INF, axis=-1)
@@ -607,7 +626,9 @@ def _exact_rescore_kernel(q32: mx.array, index_k: mx.array, w32: mx.array, lens:
     if col_mask is not None:
         vis = vis & mx.take_along_axis(col_mask[0], safe, axis=1)
     s = mx.where(vis, s, NEG_INF)
-    part = mx.argpartition(-s, kk - 1, axis=-1)[..., :kk]
+    part = _topk_pos(s, kk)
+    if part is None:
+        part = mx.argpartition(-s, kk - 1, axis=-1)[..., :kk]
     best_v = mx.take_along_axis(s, part, axis=-1)
     best_i = mx.take_along_axis(gcols, part, axis=-1)
     order = mx.argsort(best_i, axis=-1)                                                              # position order, like the streamed pass
@@ -722,7 +743,9 @@ def _consumer_topk_kernel(q32: mx.array, index_k: mx.array, w32: mx.array, lens:
     s = _EK.scores_gathered(q32[0], w32[0], mx.squeeze(index_k, axis=0), safe)                      # [n, C] fp32
     vis = (gcols < lens) & (gcols < nb) & mx.repeat(valid[0], block, axis=-1)
     s = mx.where(vis, s, NEG_INF)
-    part = mx.argpartition(-s, kk - 1, axis=-1)[..., :kk]
+    part = _topk_pos(s, kk)
+    if part is None:
+        part = mx.argpartition(-s, kk - 1, axis=-1)[..., :kk]
     best_v = mx.take_along_axis(s, part, axis=-1)
     best_i = mx.take_along_axis(gcols, part, axis=-1)
     order = mx.argsort(best_i, axis=-1)
@@ -785,6 +808,7 @@ def hierarchical_topk_prod(q32: mx.array, index_k: mx.array, w32: mx.array,
 
     if _CAND_KERNEL and cand_mask is not None and cand_src is None and _cand_kernel_ok(q32, index_k, cand_ids, kk, block):
         top_v, top_i = _consumer_topk_kernel(q32, index_k, w32, lens, cand_ids, kk, block)
+        _sp.fence(_sp.CUR[0], "i.cons", n, top_v, top_i)
         return top_v, top_i, None
 
     # ONE coarse sweep (bf16, stripped) -> [b, n, nb_blocks] fp32 maxima.
@@ -802,6 +826,7 @@ def hierarchical_topk_prod(q32: mx.array, index_k: mx.array, w32: mx.array,
                                  strip=coarse_strip, dtype=coarse_dtype,
                                  col_mask=cand_mask)
 
+    _sp.fence(_sp.CUR[0], "i.coarse", n, bm)
     # Candidate publishing (layer 20) is derived from the SAME maxima buffer:
     # no score row, no second pass. (Fused here so the coarse sweep runs once.)
     # The mask is block-aligned to `block` (the coarse block), so the caller
@@ -810,6 +835,8 @@ def hierarchical_topk_prod(q32: mx.array, index_k: mx.array, w32: mx.array,
     if cand_src is not None:
         mask = candidate_mask_from_block_maxima(bm, lens, cand_src[0], block, ids_out)
         mask = mask[:, :, :nb]          # production mask width is exactly nb
+        if ids_out:
+            _sp.fence(_sp.CUR[0], "i.cand", n, *ids_out[-1])
 
     # Exact top-k: top-(k+overfetch) blocks by coarse max, then a streamed fp32
     # re-score of only those blocks' columns. For a consumer layer the coarse
@@ -818,9 +845,11 @@ def hierarchical_topk_prod(q32: mx.array, index_k: mx.array, w32: mx.array,
     # (block-prune, then exact top-k), just never materializing the row.
     k_blocks = min(nb_blocks, kk + int(overfetch))
     blocks = top_blocks(bm, k_blocks, block_size=block)
+    _sp.fence(_sp.CUR[0], "i.topb", n, blocks)
     top_v, top_i = exact_rescore_streaming(
         q32, index_k, w32, lens, blocks, strip=exact_strip, k=k, block=block,
         col_mask=cand_mask)
+    _sp.fence(_sp.CUR[0], "i.exact", n, top_v, top_i)
     if _DUMP_DIR:
         _maybe_dump(q32, index_k, w32, lens, top_v, top_i, cand_mask, kk, block, overfetch)
     return top_v, top_i, mask

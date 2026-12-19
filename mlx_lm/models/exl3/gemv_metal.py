@@ -2026,6 +2026,324 @@ def _mm_seg_source_wide(k: int, cb: CodebookMode) -> str:
 """
 
 
+
+# v23 (EXL3_MM_SEG=v23, default OFF): v19d plus a QUARTER mapping for short blocks. A 64-row block with <= 32 live rows (the norm at ~28 rows per expert: 8-row fragment efficiency 0.89, 64-row block efficiency
+# 0.45) leaves the second simdgroup row (sgr = 1) with nothing to multiply: two of the four simdgroups only decode and wait at the barriers. For blk_len <= 32 the four simdgroups instead take one 16-column
+# quarter each of the same 32 rows (D[4][2] accumulators, two B fragments per k2 step). Every output element still accumulates the same products in the same order (k stage ascending, k2 ascending), so the
+# result is BIT-IDENTICAL to v19d; blocks with more than 32 rows run the v19d code. The A fragments are loaded device-direct by all four simdgroups (4x redundant instead of 2x).
+_QUARTER_MMA = """        if (small_blk) {
+            for (uint k2 = 0u; k2 < 4u; k2++) {
+                simdgroup_half8x8 qb0;
+                simdgroup_half8x8 qb1;
+                const threadgroup half* qrow = &wblk[k2 * 8u * %(ws)du + sgid * 16u];
+                simdgroup_load(qb0, qrow, %(ws)du);
+                simdgroup_load(qb1, qrow + 8u, %(ws)du);
+%(rows)s            }
+        } else """
+
+
+def _quarter_rows() -> str:
+    out = []
+    for r in range(4):
+        out.append(
+            "                if (rl > %du) {\n"
+            "                    simdgroup_half8x8 qa;\n"
+            "                    simdgroup_load(qa, xrow0 + (ulong)(%du) * in_features + ks * 32u + k2 * 8u, in_features);\n"
+            "                    simdgroup_multiply_accumulate(D[%d][0], qa, qb0, D[%d][0]);\n"
+            "                    simdgroup_multiply_accumulate(D[%d][1], qa, qb1, D[%d][1]);\n"
+            "                }\n" % (r, r * 8, r, r, r, r)
+        )
+    return "".join(out)
+
+
+_QUARTER_STORE = """    if (small_blk) {
+        uint cbq = colb * %(bn)du + sgid * 16u;
+        for (uint r = 0u; r < 4u; r++) {
+            if (r * 8u >= blk_len) {
+                break;
+            }
+            for (uint cf = 0u; cf < 2u; cf++) {
+                simdgroup_store(D[r][cf], &csc[sgid * 64u], 8u);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = lane; i < 64u; i += 32u) {
+                    uint rr = i >> 3u;
+                    uint cc = i & 7u;
+                    uint gr = r * 8u + rr;
+                    if (gr < blk_len) {
+                        out[(ulong)(row0 + gr) * out_e + cbq + cf * 8u + cc] = half(csc[sgid * 64u + i]);
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    } else {
+"""
+
+
+def _mm_seg_quarter(src: str) -> str:
+    """v19d source -> v23 (see the comment above)."""
+    src = _mm_seg_guarded(src)
+    a0 = "    uint tn0 = tn_base + e * tiles_per_e + colb * 4u;\n"
+    if a0 not in src:
+        raise ValueError("_mm_seg_quarter: tn0 anchor not found")
+    src = src.replace(a0, a0 + "    bool small_blk = blk_len <= 32u;                   // quarter mapping: 4 simdgroups x 16 columns over the same <= 32 rows\n    uint rl = (blk_len + 7u) >> 3u;                    // live 8-row fragments of a short block\n", 1)
+    a1 = "    const device half* xrow = xh + (ulong)(row0 + sgr * 32u) * in_features;\n"
+    if a1 not in src:
+        raise ValueError("_mm_seg_quarter: xrow anchor not found")
+    src = src.replace(a1, a1 + "    const device half* xrow0 = xh + (ulong)row0 * in_features;\n", 1)
+    a2 = "    const device half* xrow0 = xh + (ulong)row0 * in_features;\n"
+    d_init = (
+        "    simdgroup_float8x8 D[4][2];\n"
+        "    for (uint r = 0u; r < 4u; r++) {\n"
+        "        for (uint c = 0u; c < 2u; c++) {\n"
+        "            D[r][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+        "        }\n"
+        "    }\n"
+    )
+    src = src.replace(a2, a2 + d_init, 1)
+    if _MMA_GUARDED not in src:
+        raise ValueError("_mm_seg_quarter: guarded mma block not found")
+    q = _QUARTER_MMA % {"ws": _MM_WS, "rows": _quarter_rows()}
+    src = src.replace(_MMA_GUARDED, q + "{\n" + _MMA_GUARDED + "        }\n", 1)
+    st = "    // store: fp32 frags -> tg scratch -> half device rows within the segment\n"
+    if st not in src:
+        raise ValueError("_mm_seg_quarter: store anchor not found")
+    head, tail = src.split(st, 1)
+    return head + (_QUARTER_STORE % {"bn": _MM_BN}) + st + tail.rstrip("\n") + "\n    }\n"
+
+
+
+# v24 (EXL3_MM_SEG=v24, default OFF): v23 plus the A rows of a short block staged ONCE per stage into threadgroup memory (one cooperative 16-byte copy per thread: 32 rows x 32 k halves = 2 KB) instead of every
+# simdgroup loading its A fragments device-direct (four simdgroups x 4 k2 steps x up to 4 row fragments = 8 device cache lines touched per fragment for 16 useful bytes). Same values, same MMA order: bit-identical to v19d.
+_ASTAGE_COPY = """        if (small_blk) {
+            uint aq = tid & 3u;
+            uint ar = tid >> 2u;
+            const device half4* asrc = (const device half4*)(xrow0 + (ulong)ar * in_features + ks * 32u + aq * 8u);
+            ablk4[ar * 10u + aq * 2u] = asrc[0];
+            ablk4[ar * 10u + aq * 2u + 1u] = asrc[1];
+        }
+"""
+
+
+def _mm_seg_quarter_a(src: str) -> str:
+    """v19d source -> v24."""
+    import re
+
+    src = _mm_seg_quarter(src)
+    a0 = "    threadgroup float csc[4u * 64u];\n"
+    if a0 not in src:
+        raise ValueError("_mm_seg_quarter_a: csc anchor not found")
+    src = src.replace(a0, a0 + "    threadgroup half4 ablk4[32u * 10u];                // short-block A rows: 32 rows x (32 k + 8 pad) halves\n    threadgroup const half* ablk = (threadgroup const half*)ablk4;\n", 1)
+    b0 = "        threadgroup_barrier(mem_flags::mem_threadgroup);\n        if (small_blk) {\n            for (uint k2 = 0u; k2 < 4u; k2++) {\n                simdgroup_half8x8 qb0;"
+    if b0 not in src:
+        raise ValueError("_mm_seg_quarter_a: barrier anchor not found")
+    src = src.replace(b0, _ASTAGE_COPY + b0, 1)
+    n_before = src.count("simdgroup_load(qa, xrow0")
+    src = re.sub(r"simdgroup_load\(qa, xrow0 \+ \(ulong\)\((\d+)u\) \* in_features \+ ks \* 32u \+ k2 \* 8u, in_features\);",
+                 lambda m: "simdgroup_load(qa, ablk + %su * 40u + k2 * 8u, 40u);" % m.group(1), src)
+    if n_before != 4 or "simdgroup_load(qa, xrow0" in src:
+        raise ValueError("_mm_seg_quarter_a: expected 4 A loads to rewrite, found %d" % n_before)
+    return src
+
+
+
+# v25 (EXL3_MM_SEG=v25, default OFF): v19d with the trellis-word loads PIPELINED across the MMA phase. Ablating the loads (EXL3_MM_ABL=notload: words are a lane constant) takes the 1826-row layer from 58.5 to 45.1 ms
+# and the MMA phase is long enough to hide them: the 32 words each thread needs for the NEXT 32-deep stage are issued after this stage's decode (before the second barrier), so they are in flight while the
+# simdgroups run their MMAs; the decode of the next stage then reads registers. Same words, same decode, same MMA order: bit-identical to v19d. Cost: 32 more registers per thread.
+_PF_HEAD_OLD = """    uint stages = in_tiles >> 1u;             // in_tiles is even (>=32)
+    for (uint ks = 0u; ks < stages; ks++) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint it2 = 0u; it2 < 2u; it2++) {
+            uint tk = ks * 2u + it2;
+            for (uint lt = 0u; lt < 4u; lt++) {
+                const device uint* words =
+                    trellis + ((ulong)tk * src_tiles + tn0 + lt) * PACKED_U32;
+                for (uint j = 0u; j < 2u; j++) {
+                    ulong merged =
+                        ((ulong)words[i0_[j]] << 32) | (ulong)words[i1_[j]];
+"""
+_PF_LOAD = """%(ind)sfor (uint it2 = 0u; it2 < 2u; it2++) {
+%(ind)s    for (uint lt = 0u; lt < 4u; lt++) {
+%(ind)s        const device uint* pw =
+%(ind)s            trellis + ((ulong)((%(ks)s) * 2u + it2) * src_tiles + tn0 + lt) * PACKED_U32;
+%(ind)s        for (uint j = 0u; j < 2u; j++) {
+%(ind)s            wl0[(it2 * 4u + lt) * 2u + j] = pw[i0_[j]];
+%(ind)s            wl1[(it2 * 4u + lt) * 2u + j] = pw[i1_[j]];
+%(ind)s        }
+%(ind)s    }
+%(ind)s}
+"""
+_PF_HEAD_NEW = (
+    "    uint wl0[16];\n    uint wl1[16];\n"
+    "    uint stages = in_tiles >> 1u;             // in_tiles is even (>=32)\n"
+    + _PF_LOAD % {"ind": "    ", "ks": "0u"}
+    + """    for (uint ks = 0u; ks < stages; ks++) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint it2 = 0u; it2 < 2u; it2++) {
+            for (uint lt = 0u; lt < 4u; lt++) {
+                for (uint j = 0u; j < 2u; j++) {
+                    uint wi = (it2 * 4u + lt) * 2u + j;
+                    ulong merged = ((ulong)wl0[wi] << 32) | (ulong)wl1[wi];
+"""
+)
+_PF_TAIL_OLD = """                        half(dq_val);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+_PF_TAIL_NEW = (
+    """                        half(dq_val);
+                }
+            }
+        }
+        if (ks + 1u < stages) {
+"""
+    + _PF_LOAD % {"ind": "            ", "ks": "ks + 1u"}
+    + """        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+)
+
+
+def _mm_seg_prefetch(src: str) -> str:
+    """v19c source -> the pipelined-load form (apply ``_mm_seg_guarded`` afterwards for v25)."""
+    if src.count(_PF_HEAD_OLD) != 1 or src.count(_PF_TAIL_OLD) != 1:
+        raise ValueError("_mm_seg_prefetch: decode loop anchors not found")
+    return src.replace(_PF_HEAD_OLD, _PF_HEAD_NEW, 1).replace(_PF_TAIL_OLD, _PF_TAIL_NEW, 1)
+
+
+
+# v26 (EXL3_MM_SEG=v26, default OFF; BENCH ONLY until the loaders and every other trellis reader learn the layout): the trellis in SLAB-major order. The stock layout is (in_tiles, src_tiles, P): a threadgroup that
+# owns four consecutive output tiles reads 4 x P words (384 B) per k tile and then jumps src_tiles x P words (megabytes) to the next k tile, so each of its 160 stages is a fresh DRAM page. Slab-major is
+# (src_tiles / 4, in_tiles, 4, P): the whole K slab of a four-tile column group is contiguous (123 KB), read front to back. Same words, same decode, same MMA order: bit-identical to v19d.
+_SLAB_OLD = """                const device uint* words =
+                    trellis + ((ulong)tk * src_tiles + tn0 + lt) * PACKED_U32;
+"""
+_SLAB_NEW = """                const device uint* words =
+                    trellis + (((ulong)(tn0 >> 2u) * in_tiles + tk) * 4u + lt) * PACKED_U32;
+"""
+
+
+def _mm_seg_slab(src: str) -> str:
+    if src.count(_SLAB_OLD) != 1:
+        raise ValueError("_mm_seg_slab: trellis address anchor not found")
+    return src.replace(_SLAB_OLD, _SLAB_NEW, 1)
+
+
+def slab_repack_np(trellis, in_tiles: int):
+    """(in_tiles, src_tiles, P) -> (src_tiles / 4, in_tiles, 4, P), C-contiguous (numpy in, numpy out)."""
+    import numpy as np
+
+    t = np.asarray(trellis)
+    it, st, p = t.shape
+    assert it == in_tiles and st % 4 == 0, (t.shape, in_tiles)
+    return np.ascontiguousarray(t.reshape(it, st // 4, 4, p).transpose(1, 0, 2, 3))
+
+
+
+# v27 (EXL3_MM_SEG=v27, default OFF): 64-deep k stages (4 in-tiles per stage instead of 2): half the barrier pairs and loop iterations per K, twice the decode and MMA work between barriers. Needs in_tiles % 4 == 0
+# (DSv4.1: 320 and 72). threadgroup memory 9.2 KB + 1 KB scratch. Bit-identical to v19d (same products, same order).
+def _mm_seg_deep(src: str, tiles: int = 4) -> str:
+    """v19d-guarded source -> ``tiles``-in-tile (16 k each) stages: 4 = v27 (64 deep), 8 = v29 (128 deep, 18.4 KB of threadgroup memory). ``tiles`` must divide the in-tile count of every projection (gcd(320, 72) = 8)."""
+    if tiles not in (4, 8):
+        raise ValueError("tiles must be 4 or 8")
+    pairs = [
+        ("    threadgroup half wblk[32u * 72u];   // 2 in-tiles x 4 out-tiles", "    threadgroup half wblk[%du * 72u];   // %d in-tiles x 4 out-tiles" % (16 * tiles, tiles)),
+        ("    uint stages = in_tiles >> 1u;             // in_tiles is even (>=32)", "    uint stages = in_tiles / %du;              // in_tiles %% %d == 0" % (tiles, tiles)),
+        ("        for (uint it2 = 0u; it2 < 2u; it2++) {\n            uint tk = ks * 2u + it2;", "        for (uint it2 = 0u; it2 < %du; it2++) {\n            uint tk = ks * %du + it2;" % (tiles, tiles)),
+    ]
+    for old, new in pairs:
+        if src.count(old) != 1:
+            raise ValueError("_mm_seg_deep: anchor not found: " + old[:60])
+        src = src.replace(old, new, 1)
+    n_k2 = src.count("k2 < 4u")
+    n_ks = src.count("ks * 32u")
+    if n_k2 < 2 or n_ks < 2:
+        raise ValueError("_mm_seg_deep: MMA loop anchors not found")
+    return src.replace("k2 < 4u", "k2 < %du" % (2 * tiles)).replace("ks * 32u", "ks * %du" % (16 * tiles))
+
+
+# v28 (EXL3_MM_SEG=v28, default OFF): ping-pong weight tile, ONE barrier per stage. Stage s+1 is decoded into the other half of wblk while stage s is multiplied; the single barrier at the end of a stage
+# both publishes the decoded tile and retires the reads of the buffer the NEXT decode overwrites. The decode (loads + ALU + threadgroup stores) and the MMA chain are independent instruction streams in one
+# basic block, so the compiler may interleave them; no extra registers (v25 spent 32 on a register prefetch and lost on occupancy). Bit-identical to v19d. threadgroup memory 9.2 KB + 1 KB.
+_PP_DEC_A = "        for (uint it2 = 0u; it2 < 2u; it2++) {\n            uint tk = ks * 2u + it2;"
+_PP_HEAD_OLD = "    uint stages = in_tiles >> 1u;             // in_tiles is even (>=32)\n    for (uint ks = 0u; ks < stages; ks++) {\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+_PP_SPLIT = "        threadgroup_barrier(mem_flags::mem_threadgroup);\n        if (rlive == 4u) {"
+
+
+def _mm_seg_pingpong(src: str) -> str:
+    """v19d-guarded source -> ping-pong wblk, one barrier per stage."""
+    wb_old = "    threadgroup half wblk[32u * 72u];   // 2 in-tiles x 4 out-tiles"
+    if wb_old not in src or src.count(_PP_HEAD_OLD) != 1 or src.count(_PP_SPLIT) != 1:
+        raise ValueError("_mm_seg_pingpong: anchors not found")
+    src = src.replace(wb_old, "    threadgroup half wblk[2u * 32u * 72u];   // ping-pong: 2 x (2 in-tiles x 4 out-tiles)", 1)
+    head, rest = src.split(_PP_HEAD_OLD, 1)
+    dec_and_mma = rest
+    dec, mma_tail = dec_and_mma.split(_PP_SPLIT, 1)
+    # dec = the decode loops (from "for it2" to the end of the decode block), mma_tail = the MMA chain + closing of the stage loop + epilogue
+    if _PP_DEC_A not in dec:
+        raise ValueError("_mm_seg_pingpong: decode anchor not found")
+    dec_new = dec.replace("uint tk = ks * 2u + it2;", "uint tk = dks * 2u + it2;").replace("wblk[(it2 * 16u + 2u * rp + j) * 72u + lt * 16u + dcol]", "wblk[wbuf * 2304u + (it2 * 16u + 2u * rp + j) * 72u + lt * 16u + dcol]")
+    if dec_new.count("wbuf * 2304u") != 1 or "dks * 2u" not in dec_new:
+        raise ValueError("_mm_seg_pingpong: decode rewrite failed")
+    mma_head = "        if (rlive == 4u) {"
+    mma_all = mma_head + mma_tail
+    n_w = mma_all.count("&wblk[k2 * 8u * 72u + sgc * 32u]")
+    if n_w != 5:
+        raise ValueError("_mm_seg_pingpong: expected 5 wrow bases in the MMA chain, found %d" % n_w)
+    mma_new = mma_all.replace("&wblk[k2 * 8u * 72u + sgc * 32u]", "&wblk[cbuf * 2304u + k2 * 8u * 72u + sgc * 32u]")
+    # the MMA chain ends with the stage-loop closing brace followed by the epilogue: insert the barrier before that brace
+    close = "\n    }\n\n    // store: fp32 frags -> tg scratch -> half device rows within the segment"
+    if mma_new.count(close) != 1:
+        raise ValueError("_mm_seg_pingpong: stage loop end anchor not found")
+    mma_new = mma_new.replace(close, "\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n\n    // store: fp32 frags -> tg scratch -> half device rows within the segment", 1)
+    pro = (
+        "    uint stages = in_tiles >> 1u;             // in_tiles is even (>=32)\n"
+        "    {\n        const uint ks = 0u;\n        const uint dks = 0u;\n        const uint wbuf = 0u;\n" + dec_new + "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    for (uint ks = 0u; ks < stages; ks++) {\n"
+        "        const uint cbuf = ks & 1u;\n"
+        "        if (ks + 1u < stages) {\n            const uint dks = ks + 1u;\n            const uint wbuf = (ks + 1u) & 1u;\n" + dec_new + "        }\n"
+    )
+    return head + pro + mma_new
+
+
+
+# v30 / v31 (EXL3_MM_SEG=v30: v19d + shuffle decode; v31: v27 + shuffle decode; default OFF): the trellis words of a 16x16 tile (PACKED_U32 = k * 8 <= 32 words, 96 B at k = 3) are loaded ONCE per simdgroup, one word per lane,
+# and every lane gets the two words its codeword straddles with simd_shuffle instead of two device loads: 1 load + 4 shuffles per tile per thread instead of 4 loads, i.e. 4x fewer load instructions (the
+# trellis loads are 13 ms of the 58.5 ms layer in the notload ablation). Same words, same decode, same MMA order: bit-identical.
+_SHUF_OLD = """                for (uint j = 0u; j < 2u; j++) {
+                    ulong merged =
+                        ((ulong)words[i0_[j]] << 32) | (ulong)words[i1_[j]];
+"""
+_SHUF_NEW = """                const uint wreg = (lane < PACKED_U32) ? words[lane] : 0u;
+                for (uint j = 0u; j < 2u; j++) {
+                    ulong merged =
+                        ((ulong)simd_shuffle(wreg, (ushort)i0_[j]) << 32) | (ulong)simd_shuffle(wreg, (ushort)i1_[j]);
+"""
+
+
+def _mm_seg_shuffle(src: str) -> str:
+    if src.count(_SHUF_OLD) != 1:
+        raise ValueError("_mm_seg_shuffle: decode anchor not found")
+    return src.replace(_SHUF_OLD, _SHUF_NEW, 1)
+
+
+def _ablate(src: str) -> str:
+    """EXL3_MM_ABL=noa,notload (DIAGNOSTIC, numbers are garbage, TIME is the point): noa = the A fragments are a constant instead of device loads; notload = the trellis words are a lane constant instead of device loads."""
+    abl = os.environ.get("EXL3_MM_ABL", "")
+    if not abl:
+        return src
+    import re
+
+    if "noa" in abl:
+        src = re.sub(r"simdgroup_load\(\s*(qa|a|af\[k2\]),\s*xrow0?[^;]*?in_features\);", lambda m: "%s = make_filled_simdgroup_matrix<half, 8, 8>(half(1.0));" % m.group(1), src)
+    if "notload" in abl:
+        src = re.sub(r"ulong merged =\s*\(\(ulong\)words\[i0_\[j\]\] << 32\) \| \(ulong\)words\[i1_\[j\]\];", "ulong merged = (ulong)lane * 2654435761ul + (ulong)j;", src)
+    return src
+
+
 def decode_bs(decode: str) -> str:
     """Strip ``//`` comments (line splicing runs BEFORE comment removal in
     the preprocessor) and drop blank lines; used for code inlined into
@@ -2058,7 +2376,11 @@ def inner_mm_seg_mlx(
     bounds — pad values are multiplied into discarded output rows).
     """
     cb = CodebookMode(cb)
-    in_tiles, src_tiles, _ = trellis_u16.shape
+    if _MM_SEG_VERSION == "v26":                       # slab-major trellis: (src_tiles / 4, in_tiles, 4, P)
+        _g, in_tiles, _four, _ = trellis_u16.shape
+        src_tiles = _g * 4
+    else:
+        in_tiles, src_tiles, _ = trellis_u16.shape
     nb_max = int(blk_tab.shape[1])
     wide = _MM_SEG_VERSION == "v19f"
     bn = _MM_BN_WIDE if wide else _MM_BN
@@ -2077,10 +2399,29 @@ def inner_mm_seg_mlx(
             src = _mm_seg_source(k, cb)
             if _MM_SEG_VERSION in ("v19d", "v19e"):
                 src = _mm_seg_hoisted(src) if _MM_SEG_VERSION == "v19e" else _mm_seg_guarded(src)
+            elif _MM_SEG_VERSION == "v23":
+                src = _mm_seg_quarter(src)
+            elif _MM_SEG_VERSION == "v24":
+                src = _mm_seg_quarter_a(src)
+            elif _MM_SEG_VERSION == "v25":
+                src = _mm_seg_guarded(_mm_seg_prefetch(src))
+            elif _MM_SEG_VERSION == "v26":
+                src = _mm_seg_guarded(_mm_seg_slab(src))
+            elif _MM_SEG_VERSION == "v27":
+                src = _mm_seg_deep(_mm_seg_guarded(src))
+            elif _MM_SEG_VERSION == "v28":
+                src = _mm_seg_pingpong(_mm_seg_guarded(src))
+            elif _MM_SEG_VERSION == "v29":
+                src = _mm_seg_deep(_mm_seg_guarded(src), 8)
+            elif _MM_SEG_VERSION == "v30":
+                src = _mm_seg_shuffle(_mm_seg_guarded(src))
+            elif _MM_SEG_VERSION == "v31":
+                src = _mm_seg_shuffle(_mm_seg_deep(_mm_seg_guarded(src)))
             elif _MM_SEG_VERSION != "v19c":
                 raise ValueError(
-                    f"EXL3_MM_SEG={_MM_SEG_VERSION!r} is not one of v19c/v19d/v19e/v19f"
+                    f"EXL3_MM_SEG={_MM_SEG_VERSION!r} is not one of v19c/v19d/v19e/v19f/v23/v24/v25/v26/v27/v28/v29/v30/v31"
                 )
+        src = _ablate(src)
         kernel = _mm_seg_kernels[key] = mx.fast.metal_kernel(
             name=f"exl3_mm_seg_k{k}_cb{int(cb)}_{_MM_SEG_VERSION}",
             input_names=["xh", "trellis", "inv_perm", "blk_tab", "nbr", "dims"],
