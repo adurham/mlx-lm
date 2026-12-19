@@ -160,6 +160,9 @@ LAG_EXACT = env_depth("DSV41_LAG_EXACT", 0)      # exact_rescore_streaming: [b, 
 # NOT bit-identical to the bf16 chain: the kernel accumulates the head sum in fp32 (closer to the exact fp32 score the exact pass computes; max rel diff 3.8e-3 = bf16 rounding of the old chain), so a
 # block near the k+overfetch boundary can rank differently. Rows go through the one 64-row launch shape (the last chunk is zero-padded: one kernel variant, one JIT compile).
 _FUSED_COARSE = env_depth("DSV41_HIER_FUSED_COARSE", 0) > 0
+#: DSV41_HIER_FUSED_BM=1 (default OFF; needs DSV41_HIER_FUSED_COARSE=1, block 8): the fused kernel also masks the invisible keys and reduces each 8-key tile to its maximum in its epilogue, so the
+#: [rows, nb] fp32 score matrix (63 MB per 64-row launch) is never written and re-read by the where / reshape / max passes. Bit-identical block maxima (max is exact).
+_FUSED_BM = env_depth("DSV41_HIER_FUSED_BM", 0) > 0
 _FUSED_ROWS = max(16, env_depth("DSV41_HIER_FUSED_ROWS", 64))
 
 # Gathered exact kernel (DSV41_HIER_EXACT_KERNEL=1, default OFF): the exact re-score pass of every index layer (source and consumer) in ONE dispatch (indexer_exact_kernel.py: keys read straight from the
@@ -392,8 +395,14 @@ def _coarse_block_scores_fused(q32: mx.array, index_k: mx.array, lens: mx.array,
         if rows < R:                                                  # one launch shape: zero rows score 0 and are sliced off below
             qr = mx.concatenate([qr, mx.zeros((R - rows, h, d), dtype=qr.dtype)], axis=0)
             wr = mx.concatenate([wr, mx.zeros((R - rows, h), dtype=wr.dtype)], axis=0)
-        s = _F.scores(qr, keys, wr)[:rows]                           # [rows, nb] fp32
-        bm = _blockmax_masked(s, lens[r0:r1], cols, block)           # [rows, nb_blocks]
+        if _FUSED_BM and block == 8:
+            lr = lens[r0:r1].reshape(rows)
+            if rows < R:
+                lr = mx.concatenate([lr, mx.zeros((R - rows,), dtype=lr.dtype)], axis=0)
+            bm = _F.scores_blockmax(qr, keys, wr, lr)[:rows]             # [rows, nb_blocks]
+        else:
+            s = _F.scores(qr, keys, wr)[:rows]                           # [rows, nb] fp32
+            bm = _blockmax_masked(s, lens[r0:r1], cols, block)           # [rows, nb_blocks]
         lag.step(bm)
         parts.append(bm)
     lag.drain()

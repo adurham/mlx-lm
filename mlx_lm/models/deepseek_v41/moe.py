@@ -31,6 +31,7 @@ import mlx.core as mx
 
 from . import collective as _coll
 from . import donation_probe as _donation
+from . import moe_combine as _combine
 from . import subprof as _sp
 import mlx.nn as nn
 from mlx_lm.models.switch_layers import SwitchGLU
@@ -58,6 +59,9 @@ _MOE_ALLSUM_BF16 = os.environ.get("DSV41_MOE_ALLSUM_BF16", "1") == "1"
 #: of chunk i overlaps the GPU's shared-expert GEMMs of chunk i+1 (only the last chunk's 1/P of the payload is exposed). Rows are independent in the GEMMs and in the element-wise sum: bit-identical.
 _MOE_ALLSUM_SPLIT = int(os.environ.get("DSV41_MOE_ALLSUM_SPLIT", "1") or 1)
 _MOE_ALLSUM_SPLIT_MIN_ROWS = int(os.environ.get("DSV41_MOE_ALLSUM_SPLIT_MIN_ROWS", "512") or 512)
+#: DSV41_MOE_COMBINE_KERNEL=1 (default OFF): the top-k combine of a PREFILL tail (>= 128 rows) runs in one kernel (``moe_combine``: reads the 16-bit expert outputs once) instead of the
+#: cast / multiply / sum chain over [rows, k, dim] fp32 intermediates. Same per-element arithmetic in the same order (verified bit-identical by depth/moe_combine_bench.py).
+_MOE_COMBINE_KERNEL = os.environ.get("DSV41_MOE_COMBINE_KERNEL", "0") == "1"
 logger.info("[DSV41] moe.all_sum payload: %s",
             "bf16 (halved)" if _MOE_ALLSUM_BF16 else "fp32 (exact)")
 
@@ -382,7 +386,11 @@ class MoE(nn.Module):
         if _bis:
             _donation.seg("n=%d L%d f2 experts" % (xf.shape[0], self.layer_id), y)
         with span("moe.post_combine"):
-            y = mx.sum(y.astype(mx.float32) * weights[..., None], axis=-2)
+            if _MOE_COMBINE_KERNEL and xf.shape[0] >= 128 and _combine.supported(y, weights):
+                y = _combine.combine(y, weights)
+            else:
+                y = mx.sum(y.astype(mx.float32) * weights[..., None], axis=-2)
+        _sp.fence(self.layer_id, "t.comb", xf.shape[0], y)       # split2 profile only: the top-k combine
         if _bis:
             _donation.seg("n=%d L%d f3 combine" % (xf.shape[0], self.layer_id), y)
         # Order preserved exactly from the pre-span version: the sharded case
@@ -414,6 +422,7 @@ class MoE(nn.Module):
             if "shared" not in abl:
                 with span("moe.shared_experts"):
                     y = y + _shared()
+            _sp.fence(self.layer_id, "t.sh", xf.shape[0], y)       # split2 profile only: combine + shared expert (sharded)
             if "moe_allsum" not in abl:
                 with span("moe.all_sum"):
                     y = _allsum(y)

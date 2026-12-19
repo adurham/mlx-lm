@@ -186,8 +186,10 @@ class Attention(nn.Module):
         def _proj():
             # --- queries ---
             qr_ = self.q_norm(self.wq_a(x))
+            _sp.fence(self.layer_id, "q.a", n, qr_)                 # split2 profile only: x collapse/norm already done, wq_a + q_norm
             q_ = self.wq_b(qr_).reshape(bsz, n, self.n_heads, self.head_dim)
             q_ = rope_tail(q_, rd, c_q, s_q)
+            _sp.fence(self.layer_id, "q.b", n, q_)                  # wq_b + rope
 
             # --- window KV: rope tail, FP8 fake-quant over the whole vector ---
             kv_ = self.kv_norm(self.wkv(x))
@@ -329,6 +331,7 @@ class Attention(nn.Module):
                 o = mx.einsum("bsgd,grd->bsgr", o.astype(mx.float32), wo_a.astype(mx.float32))
             else:
                 o = self.wo_a(o)                                 # grouped module -> [b, s, g, r]
+            _sp.fence(self.layer_id, "o.a", rows, o)             # split2 profile only: rope inverse + wo_a
             return self.wo_b(o.reshape(bsz, rows, -1).astype(x.dtype))
 
         def _oproj(o):
