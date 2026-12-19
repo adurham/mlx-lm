@@ -72,8 +72,17 @@ _PREFILL_ASYNC_MIN_ROWS = int(os.environ.get("DSV41_PREFILL_ASYNC_MIN_ROWS", "51
 _DEEP_FORWARDS = [0]
 
 
+_ASYNC_LOGGED = [0]
+
+
 def _prefill_async_ok(rows: int) -> bool:
-    return _PREFILL_ASYNC and rows >= _PREFILL_ASYNC_MIN_ROWS and _DEEP_FORWARDS[0] >= _PREFILL_ASYNC_AFTER
+    ok = _PREFILL_ASYNC and rows >= _PREFILL_ASYNC_MIN_ROWS and _DEEP_FORWARDS[0] >= _PREFILL_ASYNC_AFTER
+    if ok:
+        _ASYNC_LOGGED[0] += 1
+        if _ASYNC_LOGGED[0] <= 3:                      # visible proof in the lane log that the unsynced path is the one being measured
+            logging.getLogger(__name__).warning("[prefill-async] collectives NOT host-synced for this %d-row forward (deep forwards so far: %d, after=%d)",
+                                                rows, _DEEP_FORWARDS[0], _PREFILL_ASYNC_AFTER)
+    return ok
 
 
 def engram_prefetch_plan(layers, hashes, n: int, chain_enabled: bool):
