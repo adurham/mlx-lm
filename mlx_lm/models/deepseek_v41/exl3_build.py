@@ -281,6 +281,18 @@ _ADVISE = _make_advise()
 #: 1.95 ms per call with no temporary, for +300 MiB resident per engram layer.
 _ENGRAM_WKV_F32 = os.environ.get("DSV41_ENGRAM_WKV_F32", "1") == "1"
 _FP32_PLAIN = ("norm.weight", "attn_sink", "hc_", "gate.bias", "q_weight", "k_weight") + (("engram.wkv.weight",) if _ENGRAM_WKV_F32 else ())
+#: DSV41_ENGRAM_WKV_TP=1 (default OFF): tensor-parallel split of ``engram.wkv`` (the [4, 6144] x [6144, 25600] fp32 GEMV each engram layer otherwise runs IN FULL on every rank,
+#: ~1.95 ms per call, memory-bound). With world > 1 and a TP group, rank r keeps of every output group g (hc key copies + the value) the rows [g*dim + r*H, g*dim + (r+1)*H), H = dim // world
+#: (``engram.wkv_tp_row_ranges``): half the weight bytes per rank at world 2 (-315 MB per engram layer), sliced in the checkpoint dtype BEFORE the fp32 cast. ``Engram`` then all-sums the partial
+#: reductions and gathers the output (``Engram._tp_tail``; DSV41_ENGRAM_WKV_TP_GATHER=out|value picks the gather). Unset, world 1 or no group: the module is built exactly as before.
+_ENGRAM_WKV_TP = os.environ.get("DSV41_ENGRAM_WKV_TP", "0") == "1"
+
+
+def _engram_wkv_tp_slice(ck: Exl3Checkpoint, name: str, dtype, args: ModelArgs, rank: int, world: int) -> mx.array:
+    """This rank's rows of ``engram.wkv.weight`` (DSV41_ENGRAM_WKV_TP), sliced in the checkpoint dtype and only then cast to ``dtype`` (the full fp32 weight is never built)."""
+    from .engram import slice_wkv_rows
+    a = mx.array(slice_wkv_rows(ck.np(name), args.hc_mult, args.dim, rank, world))
+    return a.astype(dtype) if dtype is not None and a.dtype != dtype else a
 
 
 def _engram_pool():
@@ -1051,11 +1063,17 @@ def build_block(ck: Exl3Checkpoint, args: ModelArgs, layer_id: int, *,
         raise ValueError(f"layer {layer_id}: missing={sorted(missing)[:20]} "
                          f"unexpected={sorted(unexpected)[:20]}")
     fp32 = _FP32_PLAIN
+    # DSV41_ENGRAM_WKV_TP: only a plain (unquantized) wkv weight is split; anything else keeps the replicated module
+    engram_tp = (_ENGRAM_WKV_TP and world > 1 and group is not None and blk.engram is not None
+                 and "engram.wkv.weight" in have)
     items = []
     for tail, name in have.items():
         if tail in raw_sliced:
             continue            # already set as this rank's slice above
         dt = mx.float32 if any(s in tail for s in fp32) else None
+        if engram_tp and tail == "engram.wkv.weight":
+            items.append((tail, _engram_wkv_tp_slice(ck, name, dt, args, rank, world)))
+            continue
         items.append((tail, _plain(ck, name, dt)))
     if attn_tp:
         hpr = blk.attn.n_heads
@@ -1072,6 +1090,14 @@ def build_block(ck: Exl3Checkpoint, args: ModelArgs, layer_id: int, *,
     elif "ffn.gate.bias_vl" in have:
         vl_src = "checkpoint"
     blk.load_weights(items, strict=False)
+    if engram_tp:
+        blk.engram.shard_wkv(group, rank, world)    # the weight loaded above is already this rank's slice
+        print("[ENGRAM] layer %d wkv TP split: rank %d/%d keeps %s %s, gather=%s" % (
+            layer_id, rank, world, tuple(blk.engram.wkv.weight.shape), blk.engram.wkv.weight.dtype,
+            blk.engram.tp_gather), file=sys.stderr, flush=True)
+    elif _ENGRAM_WKV_TP and world > 1 and group is not None and blk.engram is not None:
+        print("[ENGRAM] layer %d: DSV41_ENGRAM_WKV_TP set but engram.wkv is not a plain weight; "
+              "kept replicated" % layer_id, file=sys.stderr, flush=True)
     mx.eval([v for _, v in items])
     return blk, {"dense_groups": len(dense), "plain": len(items), "fused": fused,
                  "optional_absent": sorted(optional), "bias_vl": vl_src}

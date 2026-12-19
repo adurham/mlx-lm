@@ -29,13 +29,26 @@ the value into the stream by a normalized stream-key dot product pushed through
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import mlx.core as mx
 import mlx.nn as nn
 
 from .config import ModelArgs
+from . import collective as _coll
 from . import donation_probe as _donation
 from .dequant import dequant_fp8_rows
+
+#: Tensor-parallel split of ``Engram.wkv`` (``exl3_build`` turns it on with DSV41_ENGRAM_WKV_TP=1,
+#: world > 1 and a TP group; default OFF = every rank holds and runs the full projection, the
+#: unchanged path). DSV41_ENGRAM_WKV_TP_GATHER picks how the split result is put back together:
+#: ``out`` (default) = one all_sum of the [B, L, hc, 2] fp32 partial reductions, then one of the
+#: zero-padded output halves [B, L, hc, dim] in the activation dtype; ``value`` = ONE all_sum of
+#: [B, L, 2*hc + dim] fp32 (the partials plus the zero-padded value columns) and the write is done
+#: on the full width locally. Both are exact gathers (a sum with zeros), bit-identical to each other.
+WKV_TP_GATHERS = ("out", "value")
+_WKV_TP_GATHER = os.environ.get("DSV41_ENGRAM_WKV_TP_GATHER", "out")
 
 
 def _isprime(n: int) -> bool:
@@ -237,6 +250,49 @@ class QuantizedEngramEmbedding(nn.Module):
         return out.astype(mx.float32)
 
 
+def wkv_tp_row_ranges(hc_mult: int, dim: int, rank: int, world: int) -> list[tuple[int, int]]:
+    """Rank ``rank``'s output rows of ``Engram.wkv.weight`` [(hc+1)*dim, in] under the TP split.
+
+    The output is hc key copies then the value, each ``dim`` wide; of every such group g the rank
+    keeps the same ``H = dim // world`` columns: rows ``[g*dim + rank*H, g*dim + (rank+1)*H)``.
+    Concatenated in g order they form the local weight [(hc+1)*H, in], whose output is
+    ``[key 0 | ... | key hc-1 | value]`` with every part H wide (``Engram._tp_tail``'s layout).
+    """
+    if world < 1 or not 0 <= rank < world:
+        raise ValueError(f"engram wkv TP: rank {rank} out of range for world {world}")
+    if dim % world:
+        raise ValueError(f"engram wkv TP: dim {dim} not divisible by world {world}")
+    h = dim // world
+    return [(g * dim + rank * h, g * dim + (rank + 1) * h) for g in range(hc_mult + 1)]
+
+
+def slice_wkv_rows(w, hc_mult: int, dim: int, rank: int, world: int):
+    """This rank's rows (:func:`wkv_tp_row_ranges`) of a full ``wkv`` weight [(hc+1)*dim, in],
+    numpy or MLX, in the input's dtype: a contiguous [(hc+1)*(dim//world), in] array."""
+    if w.ndim != 2 or w.shape[0] != (hc_mult + 1) * dim:
+        raise ValueError(f"engram wkv TP: weight {tuple(w.shape)} is not the full "
+                         f"[(hc+1)*dim = {(hc_mult + 1) * dim}, in] projection")
+    parts = [w[a:b] for a, b in wkv_tp_row_ranges(hc_mult, dim, rank, world)]
+    if isinstance(w, np.ndarray):
+        return np.ascontiguousarray(np.concatenate(parts, axis=0))
+    return mx.contiguous(mx.concatenate(parts, axis=0))
+
+
+def _zero_padded_parts(a: mx.array, lo: int, width: int) -> list:
+    """``[zeros, a, zeros]`` (last axis) placing ``a`` [..., w] at columns [lo, lo + w) of a
+    [..., width] row. The zero parts are broadcast views of one scalar (no buffer), so ONE
+    concatenate writes the padded operand exactly once (``mx.pad`` fills the whole output and
+    then copies ``a`` into it; a zeros buffer + slice update copies it twice)."""
+    w = a.shape[-1]
+    parts = []
+    if lo:
+        parts.append(mx.broadcast_to(mx.zeros((), dtype=a.dtype), (*a.shape[:-1], lo)))
+    parts.append(a)
+    if width - lo - w:
+        parts.append(mx.broadcast_to(mx.zeros((), dtype=a.dtype), (*a.shape[:-1], width - lo - w)))
+    return parts
+
+
 class Engram(nn.Module):
     """Gated write of the n-gram lookup into the hc-expanded residual stream."""
 
@@ -255,6 +311,37 @@ class Engram(nn.Module):
                              args.dim * (args.hc_mult + 1), bias=False)
         self.q_weight = mx.ones((args.hc_mult, args.dim), dtype=mx.float32)
         self.k_weight = mx.ones((args.hc_mult, args.dim), dtype=mx.float32)
+        # Tensor-parallel split of ``wkv`` (DSV41_ENGRAM_WKV_TP; see :meth:`shard_wkv`). With
+        # tp_world == 1 (the default) every rank runs the full projection: the unchanged path.
+        self.group = None
+        self.tp_rank = 0
+        self.tp_world = 1
+        self.tp_gather = "out"
+
+    def shard_wkv(self, group, rank: int, world: int, gather: str | None = None) -> None:
+        """Switch this module to the TP split of ``wkv`` over ``world`` ranks of ``group``.
+
+        Keeps this rank's rows of the weight (:func:`wkv_tp_row_ranges`: the same ``dim // world``
+        columns of every key copy and of the value) -- the full [(hc+1)*dim, in] weight is sliced
+        here; a weight that already has the local [(hc+1)*dim//world, in] shape (``exl3_build``
+        slices the checkpoint tensor before its fp32 cast) is kept as it is. ``gather``: one of
+        :data:`WKV_TP_GATHERS` (default DSV41_ENGRAM_WKV_TP_GATHER, else ``out``)."""
+        gather = _WKV_TP_GATHER if gather is None else gather
+        if gather not in WKV_TP_GATHERS:
+            raise ValueError(f"engram wkv TP: gather {gather!r} not in {WKV_TP_GATHERS}")
+        if world < 2 or group is None:
+            raise ValueError(f"engram wkv TP needs world > 1 and a group (world={world}, "
+                             f"group={group!r})")
+        wkv_tp_row_ranges(self.hc_mult, self.dim, rank, world)        # validates rank / divisibility
+        w = self.wkv.weight
+        n_full = (self.hc_mult + 1) * self.dim
+        n_local = n_full // world
+        if w.shape[0] == n_full:
+            self.wkv.weight = slice_wkv_rows(w, self.hc_mult, self.dim, rank, world)
+        elif w.shape[0] != n_local:
+            raise ValueError(f"engram wkv TP: weight rows {w.shape[0]} are neither the full "
+                             f"{n_full} nor the per-rank {n_local}")
+        self.group, self.tp_rank, self.tp_world, self.tp_gather = group, rank, world, gather
 
     def __call__(self, x: mx.array, hash_ids: mx.array,
                  token_mask: mx.array | None = None) -> mx.array:
@@ -270,6 +357,8 @@ class Engram(nn.Module):
         kv = self.wkv(rows)                                      # [B, L, (hc+1)*dim]
         if _donation.LAYERS and x.shape[1] <= 16:
             _donation.seg("engram.wkv", kv)
+        if self.tp_world > 1:                                    # DSV41_ENGRAM_WKV_TP: kv is this rank's [B, L, (hc+1)*dim/world]
+            return self._tp_tail(x, kv, token_mask)
         key = kv[..., :self.hc_mult * self.dim].astype(mx.float32)
         value = kv[..., self.hc_mult * self.dim:].astype(mx.float32)
         key = key.reshape(*key.shape[:-1], self.hc_mult, self.dim)
@@ -287,3 +376,52 @@ class Engram(nn.Module):
             gate = mx.where(token_mask[..., None], gate, 0.0)
         out = h + gate[..., None] * value[..., None, :]
         return out.astype(x.dtype)
+
+    def _tp_tail(self, x: mx.array, kv: mx.array, token_mask: mx.array | None) -> mx.array:
+        """``__call__`` after ``wkv`` with the projection split over ``tp_world`` ranks.
+
+        ``kv`` [B, L, (hc+1)*H] holds this rank's H = dim // world columns [lo, lo + H) of every
+        key copy and of the value (:func:`wkv_tp_row_ranges`). The two reductions over ``dim`` --
+        the stream-key dot and the key's sum of squares -- are summed over the ranks' partials in
+        one all_sum; the stream norm uses the full ``x`` (replicated on every rank). The gate and
+        the write are the unsplit code's arithmetic, element for element: only the summation
+        order of those two reductions differs (fp32 rounding).
+
+        ``tp_gather`` "out": the [B, L, hc, 2] partials, then the output halves zero-padded to
+        [B, L, hc, dim] -- cast to ``x.dtype`` BEFORE that gather (a sum with zeros is exact in
+        any dtype, so this equals gathering fp32 and casting after, at half the bytes).
+        "value": ONE all_sum of [partials | zero-padded value] [B, L, 2*hc + dim] fp32 and the
+        write on the full width (bit-identical to "out")."""
+        hc, dim = self.hc_mult, self.dim
+        width = dim // self.tp_world
+        lo = self.tp_rank * width
+        key = kv[..., :hc * width].astype(mx.float32)
+        value = kv[..., hc * width:].astype(mx.float32)                   # [B, L, H]
+        key = key.reshape(*key.shape[:-1], hc, width)                     # [B, L, hc, H]
+
+        weight = self.q_weight.astype(mx.float32) * self.k_weight.astype(mx.float32)
+        h = x.astype(mx.float32)
+        h_loc = h[..., lo:lo + width]
+        p_dot = mx.sum(h_loc * weight[:, lo:lo + width] * key, axis=-1)  # [B, L, hc], this rank's columns
+        p_ksq = mx.sum(mx.square(key), axis=-1)                           # [B, L, hc], this rank's columns
+        if self.tp_gather == "value":
+            red = _coll.all_sum(mx.concatenate([p_dot, p_ksq, *_zero_padded_parts(value, lo, dim)],
+                                               axis=-1), group=self.group)
+            dot_raw, ksq, value = red[..., :hc], red[..., hc:2 * hc], red[..., 2 * hc:]
+        else:
+            red = _coll.all_sum(mx.stack([p_dot, p_ksq], axis=-1), group=self.group)   # [B, L, hc, 2]
+            dot_raw, ksq = red[..., 0], red[..., 1]
+        # mx.mean is sum * (1/n): the unsplit rstd's arithmetic on the gathered sum
+        rstd = mx.rsqrt(mx.mean(mx.square(h), axis=-1) + self.eps) * \
+            mx.rsqrt(ksq * (1.0 / dim) + self.eps)
+        dot = dot_raw * rstd * self.dim ** -0.5
+        mag = mx.sqrt(mx.maximum(mx.abs(dot), self.clamp_value))
+        gate = mx.sigmoid(mx.where(dot < 0, -mag, mag))
+        if token_mask is not None:
+            gate = mx.where(token_mask[..., None], gate, 0.0)
+        if self.tp_gather == "value":
+            out = h + gate[..., None] * value[..., None, :]
+            return out.astype(x.dtype)
+        out = (h_loc + gate[..., None] * value[..., None, :]).astype(x.dtype)   # [B, L, hc, H]
+        return _coll.all_sum(mx.concatenate(_zero_padded_parts(out, lo, dim), axis=-1),
+                             group=self.group)
