@@ -38,6 +38,7 @@ from .hc_fused import hc_expand, mixes_and_collapse
 from ...profiler import span
 
 import logging
+import contextlib
 import os
 from collections.abc import Callable
 
@@ -61,6 +62,18 @@ _DUMMY_LAUNCH = int(os.environ.get("DSV41_DUMMY_LAUNCH", "0") or 0)
 _ENGRAM_CHAIN_PREFILL = os.environ.get("DSV41_ENGRAM_CHAIN_PREFILL", "0") == "1"
 #: DSV41_ENGRAM_DEFER=0 restores the old order (host read of the verify ids, hashing and prefetch BEFORE layer 0 is built).
 _ENGRAM_DEFER = os.environ.get("DSV41_ENGRAM_DEFER", "1") == "1"
+#: DSV41_PREFILL_ASYNC_COLLECTIVES=1 (default OFF): once ``DSV41_PREFILL_ASYNC_AFTER`` (6) deep forwards (>= DSV41_PREFILL_ASYNC_MIN_ROWS = 512 rows, warmup chunks included) have completed in this process, prefill forwards
+#: stop host-syncing every collective (``collective.sync_collectives``): all_sum results feed the next op through the graph like in decode, the engine's every-2-layers fence bounds how far a rank can run ahead (<= 2 layers),
+#: and the host no longer drains the GPU, waits for the CPU-stream all_sum and re-encodes behind it 80 times per prefill. The always-sync rule exists for first-use JIT skew (a rank compiling a kernel for 4-7 s while its peer's
+#: command buffer waits past the Metal watchdog): by the sixth deep forward every prefill kernel has compiled on both ranks. Anything shallower or earlier keeps the host-synchronised path.
+_PREFILL_ASYNC = os.environ.get("DSV41_PREFILL_ASYNC_COLLECTIVES", "0") == "1"
+_PREFILL_ASYNC_AFTER = int(os.environ.get("DSV41_PREFILL_ASYNC_AFTER", "6") or 6)
+_PREFILL_ASYNC_MIN_ROWS = int(os.environ.get("DSV41_PREFILL_ASYNC_MIN_ROWS", "512") or 512)
+_DEEP_FORWARDS = [0]
+
+
+def _prefill_async_ok(rows: int) -> bool:
+    return _PREFILL_ASYNC and rows >= _PREFILL_ASYNC_MIN_ROWS and _DEEP_FORWARDS[0] >= _PREFILL_ASYNC_AFTER
 
 
 def engram_prefetch_plan(layers, hashes, n: int, chain_enabled: bool):
@@ -284,12 +297,18 @@ class Model(nn.Module):
         # out on the third 512-row piece once warm_guard had stopped syncing).
         # Cost is negligible at this granularity; decode/verify (<=16 rows)
         # keep the fast in-graph path after warmup.
-        guard = (_coll.sync_collectives() if int(input_ids.shape[1]) > 16
-                 else _coll.warm_guard(key))
+        rows = int(input_ids.shape[1])
+        if rows > 16:
+            guard = contextlib.nullcontext() if _prefill_async_ok(rows) else _coll.sync_collectives()
+        else:
+            guard = _coll.warm_guard(key)
         with guard:
-            return self._forward(input_ids, cache, last_logit_only=last_logit_only,
-                                 return_taps=return_taps, argmax=argmax,
-                                 logprobs=logprobs)
+            out = self._forward(input_ids, cache, last_logit_only=last_logit_only,
+                                return_taps=return_taps, argmax=argmax,
+                                logprobs=logprobs)
+        if rows >= _PREFILL_ASYNC_MIN_ROWS:
+            _DEEP_FORWARDS[0] += 1
+        return out
 
     def _engram_hashes(self, input_ids, start_pos: int, cache, img, n: int):
         """Host side of the engram lookup: n-gram hash ids for these rows (reads the ids back from the device), and the row-read prefetches.

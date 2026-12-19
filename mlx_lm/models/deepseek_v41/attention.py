@@ -35,6 +35,7 @@ import mlx.core as mx
 from . import collective as _coll
 from . import donation_probe as _donation
 from . import moe as _moe
+from . import subprof as _sp
 import mlx.nn as nn
 
 from .compressor import Compressor
@@ -200,6 +201,8 @@ class Attention(nn.Module):
                 qr2, q2, kv2_ = _proj()
                 qr, q, kv = qr + 0.0 * qr2, q + 0.0 * q2, kv + 0.0 * kv2_
 
+        _sp.fence(self.layer_id, "qkv", n, qr, q, kv)
+
         with span("attn.kv_cache"):
             lc = cache.layers[self.layer_id]
             prev = lc.window_chrono(start_pos)                      # [b, Wp, hd]
@@ -232,6 +235,8 @@ class Attention(nn.Module):
                 with span("attn.compressor"):
                     latents = self.compressor(x, start_pos, lc.comp_state)
                 shared.kv_src_cache = src = lc
+                if latents is not None:
+                    _sp.fence(self.layer_id, "comp", n, latents)
 
             # indexer runs on the pre-RoPE latents, before the cache write
             if self.is_index_source:
@@ -272,6 +277,7 @@ class Attention(nn.Module):
                                                 self._freqvec, index_k, shared,
                                                 band=band, group=self.group)
                 shared.topk_idxs = cidx
+                _sp.fence(self.layer_id, "idx", n, cidx)
             else:
                 cidx = shared.topk_idxs
 
@@ -311,6 +317,8 @@ class Attention(nn.Module):
                     o = o + 0.0 * sparse_attn(q, kv_all, sink, idxs, self.softmax_scale,
                                               chunk=_PREFILL_CHUNK, kv2=kv2, split=offset, **extra)
 
+        _sp.fence(self.layer_id, "sdpa", n, o)
+
         # --- inverse rope, grouped block-diagonal output LoRA ---
         def _oproj_rows(o):                                      # rope already applied; any row chunk
             rows = o.shape[1]
@@ -344,4 +352,5 @@ class Attention(nn.Module):
                 if "dup_attn_allsum" in abl:
                     red = red + 0.0 * _coll.all_sum(out, group=self.group)
                 out = red
+        _sp.fence(self.layer_id, "oproj", n, out)
         return out

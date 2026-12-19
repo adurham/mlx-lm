@@ -31,6 +31,7 @@ import mlx.core as mx
 
 from . import collective as _coll
 from . import donation_probe as _donation
+from . import subprof as _sp
 import mlx.nn as nn
 from mlx_lm.models.switch_layers import SwitchGLU
 
@@ -358,6 +359,7 @@ class MoE(nn.Module):
             w2, i2 = self.gate(xf, None if image_mask is None else image_mask.reshape(-1), None, self.layer_id)
             weights = weights + 0.0 * w2
             indices = indices + 0 * i2
+        _sp.fence(self.layer_id, "gate", xf.shape[0], weights, indices)
         _bis = _donation.LAYERS and xf.shape[0] <= 16          # DIAGNOSTIC (DSV41_DONATION_PROBE=layers): forced eval between FFN stages
         if _bis:
             _donation.seg("n=%d L%d f1 gate" % (xf.shape[0], self.layer_id), weights, indices)
@@ -371,6 +373,7 @@ class MoE(nn.Module):
                 y = self.experts(xf, indices)                    # [tokens, topk, dim]
                 if "dup_experts" in abl:
                     y = y + 0.0 * self.experts(xf, indices)
+        _sp.fence(self.layer_id, "experts", xf.shape[0], y)
         # Attribution spans only (zero wall cost): the tail below was previously
         # charged to the enclosing block span because its work drains at the
         # block's exit eval. Naming it here is what makes the per-op share
@@ -425,4 +428,5 @@ class MoE(nn.Module):
             if "shared" not in abl:
                 with span("moe.shared_experts"):
                     y = y + _shared()
+        _sp.fence(self.layer_id, "tail", xf.shape[0], y)
         return y.reshape(shape).astype(x.dtype)
