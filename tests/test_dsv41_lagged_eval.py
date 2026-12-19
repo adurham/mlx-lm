@@ -1,0 +1,218 @@
+# Copyright © 2026 Adam Durham (hermes-gw)
+"""Lagged strip evaluation (lagged_eval.py): the host blocks later, the numbers do not move.
+
+* ``Lag`` itself: the exact order of ``async_eval`` / ``eval`` calls at depth 0 (the old blocking ``mx.eval``), 1 and 3, and that ``drain`` finishes everything.
+* Every loop that uses it is BIT-IDENTICAL across lag depths: the coarse pass, the consumer (candidate) coarse pass, the exact re-score, the whole ``hierarchical_topk_prod`` (source layer with
+  a candidate mask, consumer layer), and the sparse-attention query-tile fence.
+
+Run (mlx-lm worktree root):  PYTHONPATH=$PWD <venv>/bin/python -m pytest tests/test_dsv41_lagged_eval.py -q
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+import mlx.core as mx
+
+from mlx_lm.models.deepseek_v41 import indexer_hierarchical as H
+from mlx_lm.models.deepseek_v41 import lagged_eval as LE
+from mlx_lm.models.deepseek_v41 import sparse_attention as sa
+
+
+# ---------------------------------------------------------------- Lag itself
+class _Rec:
+    def __init__(self):
+        self.calls = []
+
+    def async_eval(self, *a):
+        self.calls.append(("async", tuple(id(x) for x in a)))
+
+    def eval(self, *a):
+        self.calls.append(("eval", tuple(id(x) for x in a)))
+
+
+@pytest.mark.parametrize("depth, expect", [
+    (0, ["async a", "eval a", "async b", "eval b", "async c", "eval c"]),
+    (1, ["async a", "async b", "eval a", "async c", "eval b", "eval c"]),
+    (3, ["async a", "async b", "async c", "eval a", "eval b", "eval c"]),
+])
+def test_lag_call_order(monkeypatch, depth, expect):
+    rec = _Rec()
+    monkeypatch.setattr(LE.mx, "async_eval", rec.async_eval)
+    monkeypatch.setattr(LE.mx, "eval", rec.eval)
+    arrs = {"a": object(), "b": object(), "c": object()}
+    names = {id(v): k for k, v in arrs.items()}
+    lag = LE.Lag(depth)
+    for k in "abc":
+        lag.step(arrs[k])
+    lag.drain()
+    got = ["%s %s" % (kind, names[ids[0]]) for kind, ids in rec.calls]
+    assert got == expect
+    assert not lag._q
+
+
+def test_lag_ignores_none_and_empty(monkeypatch):
+    rec = _Rec()
+    monkeypatch.setattr(LE.mx, "async_eval", rec.async_eval)
+    monkeypatch.setattr(LE.mx, "eval", rec.eval)
+    lag = LE.Lag(1)
+    lag.step()
+    lag.step(None, None)
+    lag.drain()
+    assert rec.calls == []
+
+
+def test_env_depth(monkeypatch):
+    monkeypatch.delenv("X_LAG", raising=False)
+    assert LE.env_depth("X_LAG", 2) == 2
+    for raw, want in (("0", 0), ("3", 3), ("99", 8), ("-4", 0), ("junk", 2), ("", 2)):
+        monkeypatch.setenv("X_LAG", raw)
+        assert LE.env_depth("X_LAG", 2) == want, raw
+
+
+# ----------------------------------------------------------------- loops
+def _inputs(seed, *, b=1, n=48, nb=1536, h=8, d=64):
+    rng = np.random.default_rng(seed)
+    q = mx.array(rng.standard_normal((b, n, h, d)).astype(np.float32))
+    k = mx.array(rng.standard_normal((b, nb, d)).astype(np.float32)).astype(mx.bfloat16)
+    w = mx.array(rng.standard_normal((b, n, h)).astype(np.float32))
+    return q, k, w
+
+
+def _block_mask(rng, b, n, nb, block, n_keep):
+    NB = -(-nb // block)
+    keep = np.zeros((b, n, NB), bool)
+    for bi in range(b):
+        for r in range(n):
+            keep[bi, r, rng.choice(NB, size=min(n_keep, NB), replace=False)] = True
+    return mx.array(np.repeat(keep, block, axis=-1)[..., :nb])
+
+
+def _set(monkeypatch, coarse, cand, exact):
+    monkeypatch.setattr(H, "LAG_COARSE", coarse)
+    monkeypatch.setattr(H, "LAG_CAND", cand)
+    monkeypatch.setattr(H, "LAG_EXACT", exact)
+
+
+DEPTHS = [(0, 0, 0), (1, 1, 1), (2, 2, 4), (1, 3, 2)]
+
+
+def _same(a, b, tag):
+    assert a.shape == b.shape, tag
+    assert np.array_equal(a, b), "%s differs in %d cells" % (tag, int((a != b).sum()))
+
+
+def test_coarse_pass_bit_identical_across_depths(monkeypatch):
+    q, k, w = _inputs(0)
+    lens = mx.full((q.shape[1], 1), k.shape[1], mx.int32)
+    ref = None
+    for c, d, e in DEPTHS:
+        _set(monkeypatch, c, d, e)
+        bm = H.coarse_block_scores(q, k, w, lens, block=8, strip=256)         # 6 strips
+        mx.eval(bm)
+        got = np.array(bm)
+        ref = got if ref is None else ref
+        _same(ref, got, "coarse depth %s" % ((c, d, e),))
+    assert np.isfinite(ref).all()
+
+
+def test_candidate_coarse_pass_bit_identical_across_depths(monkeypatch):
+    q, k, w = _inputs(1)
+    n, nb = q.shape[1], k.shape[1]
+    lens = mx.full((n, 1), nb, mx.int32)
+    cmask = _block_mask(np.random.default_rng(3), 1, n, nb, 8, 40)
+    ref = None
+    for c, d, e in DEPTHS:
+        _set(monkeypatch, c, d, e)
+        bm = H.coarse_block_scores_candidates(q, k, w, lens, cmask, block=8, strip=H.coarse_gather_strip(256, q.shape[2], q.shape[3], 8))
+        mx.eval(bm)
+        got = np.array(bm)
+        ref = got if ref is None else ref
+        _same(ref, got, "candidate coarse depth %s" % ((c, d, e),))
+    assert (np.isfinite(ref).sum(-1) == 40).all()
+
+
+def test_exact_rescore_bit_identical_across_depths(monkeypatch):
+    q, k, w = _inputs(2)
+    n, nb = q.shape[1], k.shape[1]
+    lens = mx.full((n, 1), nb, mx.int32)
+    bm = H.coarse_block_scores(q, k, w, lens, block=8, strip=512)
+    blocks = H.top_blocks(bm, 80, block_size=8)
+    ref = None
+    for c, d, e in DEPTHS:
+        _set(monkeypatch, c, d, e)
+        v, i = H.exact_rescore_streaming(q, k, w, lens, blocks, strip=80, k=64, block=8)      # 8 strips
+        mx.eval(v, i)
+        got = (np.array(v), np.array(i))
+        ref = got if ref is None else ref
+        _same(ref[0], got[0], "exact top_v depth %s" % ((c, d, e),))
+        _same(ref[1], got[1], "exact top_i depth %s" % ((c, d, e),))
+
+
+def test_hierarchical_topk_prod_bit_identical_across_depths(monkeypatch):
+    """A candidate SOURCE layer (publishes the mask) and a CONSUMER layer (scores only the mask) end to end."""
+    q, k, w = _inputs(3)
+    n, nb = q.shape[1], k.shape[1]
+    lens = mx.full((n, 1), nb, mx.int32)
+    cmask = _block_mask(np.random.default_rng(5), 1, n, nb, 8, 60)
+    ref_src = ref_con = None
+    for c, d, e in DEPTHS:
+        _set(monkeypatch, c, d, e)
+        v, i, m = H.hierarchical_topk_prod(q, k, w, lens, 64, 8, 256, 80, 16, cand_src=(40, 8))
+        mx.eval(v, i, m)
+        src = (np.array(v), np.array(i), np.array(m))
+        v2, i2, m2 = H.hierarchical_topk_prod(q, k, w, lens, 64, 8, 256, 80, 16, cand_mask=cmask, consumer_skip=True)
+        mx.eval(v2, i2)
+        con = (np.array(v2), np.array(i2))
+        ref_src = src if ref_src is None else ref_src
+        ref_con = con if ref_con is None else ref_con
+        for a, b, nm in zip(ref_src, src, ("top_v", "top_i", "mask")):
+            _same(a, b, "source %s depth %s" % (nm, (c, d, e)))
+        for a, b, nm in zip(ref_con, con, ("top_v", "top_i")):
+            _same(a, b, "consumer %s depth %s" % (nm, (c, d, e)))
+
+
+# --------------------------------------------------------- sparse attention
+def _sparse_inputs(seed=7, m=96):
+    rng = np.random.default_rng(seed)
+    b, h, d, k, n = 1, 4, 64, 40, 256
+    q = mx.array(rng.standard_normal((b, m, h, d)).astype(np.float32))
+    kv = mx.array(rng.standard_normal((b, n, d)).astype(np.float32)).astype(mx.bfloat16)
+    sink = mx.array(rng.standard_normal((h,)).astype(np.float32))
+    idx = mx.array(rng.integers(0, n, size=(b, m, k)).astype(np.int32))
+    idx[:, :, :5] = -1
+    return q, kv, sink, idx
+
+
+def test_sparse_attn_tile_fence_lag_bit_identical(monkeypatch):
+    q, kv, sink, idx = _sparse_inputs()
+    outs = {}
+    for lag in (-1, 0, 1, 2, 5):
+        monkeypatch.setattr(sa, "_SPARSE_LAG", lag)
+        o = sa.sparse_attn(q, kv, sink, idx, 0.125, chunk=16)               # 6 query tiles, fence on (m > 16)
+        mx.eval(o)
+        outs[lag] = np.array(o)
+    for lag in (0, 1, 2, 5):
+        _same(outs[-1], outs[lag], "sparse_attn lag %d" % lag)
+
+
+def test_sparse_attn_lag_two_source_bit_identical(monkeypatch):
+    rng = np.random.default_rng(11)
+    b, m, h, d, k = 1, 80, 4, 64, 32
+    split, n2 = 64, 128
+    q = mx.array(rng.standard_normal((b, m, h, d)).astype(np.float32))
+    kv = mx.array(rng.standard_normal((b, split, d)).astype(np.float32)).astype(mx.bfloat16)
+    kv2 = mx.array(rng.standard_normal((b, n2, d)).astype(np.float32)).astype(mx.bfloat16)
+    sink = mx.array(rng.standard_normal((h,)).astype(np.float32))
+    win = rng.integers(0, split, size=(b, m, 8)).astype(np.int32)
+    top = (rng.integers(0, n2, size=(b, m, k - 8)) + split).astype(np.int32)
+    idx = mx.array(np.concatenate([win, top], axis=-1))
+    ref = None
+    for lag in (-1, 0, 2):
+        monkeypatch.setattr(sa, "_SPARSE_LAG", lag)
+        o = sa.sparse_attn(q, kv, sink, idx, 0.125, chunk=16, kv2=kv2, split=split, colsplit=8)
+        mx.eval(o)
+        got = np.array(o)
+        ref = got if ref is None else ref
+        _same(ref, got, "two-source sparse_attn lag %d" % lag)

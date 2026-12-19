@@ -73,6 +73,7 @@ import mlx.core as mx
 
 from . import sparse_fused as _fused
 from ._gates import _FENCE_MIN_ROWS
+from .lagged_eval import Lag, env_depth
 from .layers import pos_memo
 
 NEG_INF = -1e30
@@ -177,6 +178,10 @@ _FUSED_DECODE = os.environ.get("DSV41_SPARSE_FUSED_DECODE", "0") == "1"
 # queue; the gate does NOT trade the bound away. The exact async peak is
 # UNMEASURED on the real model (see the branch report).
 _FENCE_ASYNC = os.environ.get("DSV41_SPARSE_ASYNC_FENCE", "0") == "1"
+# Lagged per-tile fence (lagged_eval.py). DSV41_SPARSE_LAG=N (N >= 0) replaces the per-query-tile fence by "submit this tile, wait for the tile N behind it": the GPU keeps the next tile queued
+# while the host waits, and at most N+1 tiles' intermediates (one [Tq, k, d] gather each, ~170 MB at Tq=256) are alive. N=0 is the blocking fence. Unset (-1) = the legacy behaviour above.
+# Same ops and dtypes at every depth: outputs are bit-identical.
+_SPARSE_LAG = env_depth("DSV41_SPARSE_LAG", -1)
 
 _COMPILED: dict = {}
 
@@ -469,6 +474,7 @@ def sparse_attn(q: mx.array, kv: mx.array, attn_sink: mx.array, topk_idxs: mx.ar
         colsplit_i = int(colsplit)
     sink = attn_sink.astype(mx.float32).reshape(1, h, 1)
 
+    lag = Lag(_SPARSE_LAG) if (fence_on and _SPARSE_LAG >= 0) else None
     outs = []
     for qs in range(0, m, qt):
         qe = min(qs + qt, m)
@@ -505,10 +511,15 @@ def sparse_attn(q: mx.array, kv: mx.array, attn_sink: mx.array, topk_idxs: mx.ar
             # is built, so only one tile's intermediates are ever live. C3
             # queues it (mx.async_eval) instead of blocking, and the single
             # mx.eval below keeps the "returns an evaluated tensor" contract.
-            (mx.async_eval if async_fence else mx.eval)(out)
+            if lag is not None:
+                lag.step(out)
+            else:
+                (mx.async_eval if async_fence else mx.eval)(out)
         outs.append(out)
 
     out = mx.concatenate(outs, axis=1) if len(outs) > 1 else outs[0]
+    if lag is not None:
+        lag.drain()
     if async_fence:
         # One blocking eval per call: the returned tensor must be evaluated
         # under every fence mode, exactly as the per-tile mx.eval path is.

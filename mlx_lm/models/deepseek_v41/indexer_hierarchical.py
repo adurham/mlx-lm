@@ -138,8 +138,17 @@ from __future__ import annotations
 
 import mlx.core as mx
 
+from .lagged_eval import Lag, env_depth
+
 NEG_INF = float("-inf")
 POS_INF = float("inf")
+
+# Strip pipelining (lagged_eval.py). Each streamed pass bounds its lazy graph with a host round trip per strip; with a depth > 0 the strip is submitted asynchronously and the host waits for the
+# strip ``depth`` behind it instead, so the GPU never drains between strips. 0 = the old blocking ``mx.eval`` per strip (default until measured). At most depth+1 strips' transients are alive:
+# pair a deeper lag with a smaller DSV41_INDEXER_HIER_STRIP / exact budget. Outputs are bit-identical at every depth (same ops, only the host blocking points move).
+LAG_COARSE = env_depth("DSV41_LAG_COARSE", 0)    # coarse_block_scores: one [b, n, h, strip] einsum transient per strip
+LAG_CAND = env_depth("DSV41_LAG_CAND", 0)        # coarse_block_scores_candidates (consumer layers)
+LAG_EXACT = env_depth("DSV41_LAG_EXACT", 0)      # exact_rescore_streaming: [b, n, c, d] key gather per strip (small, tolerates a deeper lag)
 
 # --- prototype knobs (see "M2 knobs" above) ---------------------------------
 HIER_BLOCK = 8            # columns per coarse block (== candidate_block_size)
@@ -239,6 +248,7 @@ def coarse_block_scores(q32: mx.array, index_k: mx.array, w32: mx.array,
     block_maxima = mx.full((bsz, n, nb_blocks), NEG_INF, dtype=mx.float32)
     qc = q32.astype(dtype)
     wc = w32.astype(dtype)
+    lag = Lag(LAG_COARSE)
 
     for c0 in range(0, nb, st):
         c1 = min(c0 + st, nb)
@@ -250,7 +260,7 @@ def coarse_block_scores(q32: mx.array, index_k: mx.array, w32: mx.array,
         if col_mask is not None:
             vis = vis & col_mask[:, :, c0:c1]
         s = mx.where(vis, s, mx.array(NEG_INF, dtype=dtype))
-        mx.eval(s)                                             # bound the peak
+        lag.step(s)                                            # bound the peak (blocking mx.eval at LAG_COARSE=0)
 
         nt = -(-t // block)
         pad = nt * block - t
@@ -260,6 +270,7 @@ def coarse_block_scores(q32: mx.array, index_k: mx.array, w32: mx.array,
         bv = s.reshape(bsz, n, nt, block).max(axis=-1).astype(mx.float32)
         b0 = c0 // block
         block_maxima[:, :, b0:b0 + nt] = bv
+    lag.drain()
     mx.eval(block_maxima)
     return block_maxima
 
@@ -376,6 +387,7 @@ def coarse_block_scores_candidates(q32: mx.array, index_k: mx.array, w32: mx.arr
     neg = mx.array(NEG_INF, dtype=dtype)
     bp = max(1, int(strip) // block)
     lane = mx.arange(block, dtype=mx.int32)
+    lag = Lag(LAG_CAND)
     for s0 in range(0, max_cand, bp):
         s1 = min(s0 + bp, max_cand)
         bs = s1 - s0
@@ -389,7 +401,8 @@ def coarse_block_scores_candidates(q32: mx.array, index_k: mx.array, w32: mx.arr
         s = mx.where(vis, s, neg)
         bv = s.reshape(bsz, n, bs, block).max(axis=-1).astype(mx.float32)
         bm = mx.put_along_axis(bm, bid, bv, axis=-1)
-        mx.eval(bm)                                              # bound the peak
+        lag.step(bm)                                             # bound the peak (blocking mx.eval at LAG_CAND=0)
+    lag.drain()
     return bm[:, :, :nb_blocks]
 
 
@@ -483,6 +496,7 @@ def exact_rescore_streaming(q32: mx.array, index_k: mx.array, w32: mx.array,
 
     block = max(1, int(block))
     bp = max(1, int(strip) // block)
+    lag = Lag(LAG_EXACT)
     for s0 in range(0, kb, bp):
         s1 = min(s0 + bp, kb)
         bid = blocks[:, :, s0:s1]                              # [b, n, bs]
@@ -507,8 +521,9 @@ def exact_rescore_streaming(q32: mx.array, index_k: mx.array, w32: mx.array,
         # which is exactly the set the old mid-strip `mx.eval(s)` bounded
         # (peak = max(score transient, merged [b,n,kk*2])). Halves the strip
         # sync count on the dominant per-chunk host-round-trip site.
-        mx.eval(best_v, best_i)
+        lag.step(best_v, best_i)
 
+    lag.drain()
     order = mx.argsort(best_i, axis=-1)                        # position order
     best_i = mx.take_along_axis(best_i, order, axis=-1)
     best_v = mx.take_along_axis(best_v, order, axis=-1)
