@@ -170,6 +170,16 @@ _FUSED_DECODE = os.environ.get("DSV41_SPARSE_FUSED_DECODE", "0") == "1"
 #: DSV41_SPARSE_PREFILL_KERNEL=1: prefill calls (m > _FENCE_MIN_ROWS rows, batch 1, bf16, head_dim 512, <= 32 heads) run the two MMA kernels of ``sparse_prefill`` (gather straight into threadgroup memory,
 #: no [rows, k, 512] gather tensor, no per-query-tile host fences) instead of the tiled MLX path. Same rounding points as the tiled path; only the fp32 summation order differs.
 _PREFILL_KERNEL = os.environ.get("DSV41_SPARSE_PREFILL_KERNEL", "0") == "1"
+#: DSV41_SPARSE_PREFILL_MIN_ROWS=N (default 0 = no extra floor): the prefill kernels run only for forwards of MORE than max(_FENCE_MIN_ROWS, N) rows. A short forward gains nothing from them (its tiled path is a
+#: few ms) but their fp32 summation order differs from the tiled path, so a short prompt follows a different greedy path for no benefit: the 18-token battery prompt ``pencil_history`` falls into a repetition loop
+#: under the kernels and is CLEAN on the tiled path. With N=256 every short forward keeps the tiled path bit-for-bit and every real delta prefill (>= ~1K rows) keeps the kernels.
+_PREFILL_KERNEL_MIN_ROWS = int(os.environ.get("DSV41_SPARSE_PREFILL_MIN_ROWS", "0") or 0)
+
+
+def _prefill_kernel_rows_ok(m: int) -> bool:
+    """True when a forward of ``m`` query rows may take the fused prefill kernels: the flag is on and ``m`` exceeds both the fence floor and ``DSV41_SPARSE_PREFILL_MIN_ROWS``."""
+    return _PREFILL_KERNEL and m > max(_FENCE_MIN_ROWS, _PREFILL_KERNEL_MIN_ROWS)
+
 # Async per-tile fence (workstream C3, 2026-10-06). OFF by default = the
 # blocking per-tile ``mx.eval`` documented above (``qtile``). When ON the
 # per-tile fence becomes ``mx.async_eval`` -- the tile is queued without a host
@@ -439,7 +449,7 @@ def sparse_attn(q: mx.array, kv: mx.array, attn_sink: mx.array, topk_idxs: mx.ar
             return _fused.fused_decode(q, kv, attn_sink, topk_idxs, softmax_scale, kv2=kv2,
                                        split=split_i if kv2 is not None else None)
         _fused.note_unsupported(q, kv, kv2, topk_idxs)
-    if _PREFILL_KERNEL and m > _FENCE_MIN_ROWS and _spf.supported(q, kv, kv2, topk_idxs):
+    if _prefill_kernel_rows_ok(m) and _spf.supported(q, kv, kv2, topk_idxs):
         return _spf.sparse_attn_prefill(q, kv, attn_sink, topk_idxs, softmax_scale, kv2=kv2, split=split_i if kv2 is not None else None)
     qt, kt = plan_tiles(h, d, kdim, chunk, wdtype)
     # The fence bounds prefill memory (many query tiles live at once). A decode
