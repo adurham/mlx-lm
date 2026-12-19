@@ -55,6 +55,10 @@ _DOT_FWD = [0]
 #: DSV41_DUMMY_LAUNCH=K (PROFILING ONLY, default 0): after every layer of a decode / verify forward run K dependent no-op adds (``h + 0``) -- K extra tiny kernel launches per layer, so
 #: (round_ms(K) - round_ms(0)) / (K * n_layers) is the marginal cost of one small dependent launch in this pipeline.
 _DUMMY_LAUNCH = int(os.environ.get("DSV41_DUMMY_LAUNCH", "0") or 0)
+#: DSV41_ENGRAM_CHAIN_PREFILL=1 (default OFF) applies the same chain to PREFILL forwards: only the first table is read at the top of the forward, the second right after the first is consumed. A 1826-row delta
+#: needs ~175K preads (two tables x weight + scale, ~44K unique rows each) and the layer-1 lookup WAITS 0.39 s for them (EXO_PREFILL_LAYER_PROF=split: L01 attention half wall 479 ms, GPU 91 ms) because
+#: both tables' reads compete for the same pool and SSD; the second table is not needed until layer 14, 2.5 s later.
+_ENGRAM_CHAIN_PREFILL = os.environ.get("DSV41_ENGRAM_CHAIN_PREFILL", "0") == "1"
 #: DSV41_ENGRAM_DEFER=0 restores the old order (host read of the verify ids, hashing and prefetch BEFORE layer 0 is built).
 _ENGRAM_DEFER = os.environ.get("DSV41_ENGRAM_DEFER", "1") == "1"
 
@@ -70,7 +74,7 @@ def engram_prefetch_plan(layers, hashes, n: int, chain_enabled: bool):
         emb = getattr(layer.engram, "embed", None) if layer.engram is not None else None
         if hasattr(emb, "prefetch"):
             chain.append((emb, hashes[:, :, layer.engram.layer_hash_index]))
-    if chain_enabled and n <= 16 and len(chain) > 1:
+    if chain_enabled and (n <= 16 or _ENGRAM_CHAIN_PREFILL) and len(chain) > 1:
         return chain[:1], {id(chain[i][0]): chain[i + 1] for i in range(len(chain) - 1)}
     return chain, {}
 

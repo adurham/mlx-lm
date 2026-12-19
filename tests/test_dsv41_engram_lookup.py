@@ -221,6 +221,22 @@ class PrefetchPlan(unittest.TestCase):
             self.assertEqual(chain_next, {})
             self.assertEqual(self.log[:3], [("prefetch", "t1"), ("prefetch", "t14"), ("prefetch", "t22")])
 
+    def test_prefill_chain_flag_chains_a_prefill_forward_too(self):
+        """DSV41_ENGRAM_CHAIN_PREFILL=1: a 1826-row prefill reads the first table alone and the next one right after the first is consumed (default off = the all-at-once test above)."""
+        old = B_model._ENGRAM_CHAIN_PREFILL
+        B_model._ENGRAM_CHAIN_PREFILL = True
+        try:
+            issue_now, chain_next = self._run(40, True)
+            self.assertEqual([e.name for e, _ in issue_now], ["t1"])
+            self.assertEqual(len(chain_next), 2)
+            self.assertEqual(self.log, [("prefetch", "t1"), ("use", "t1"), ("prefetch", "t14"), ("use", "t14"), ("prefetch", "t22"), ("use", "t22")])
+            self.log.clear()
+            issue_now, chain_next = self._run(40, False)                  # DSV41_ENGRAM_CHAIN=0 still wins
+            self.assertEqual([e.name for e, _ in issue_now], ["t1", "t14", "t22"])
+            self.assertEqual(chain_next, {})
+        finally:
+            B_model._ENGRAM_CHAIN_PREFILL = old
+
     def test_single_table_is_unchanged(self):
         self.layers = _layers(self.log, ids=(1,))
         issue_now, chain_next = B_model.engram_prefetch_plan(self.layers, self.hashes, 4, True)
