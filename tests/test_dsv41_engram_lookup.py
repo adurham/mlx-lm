@@ -244,5 +244,48 @@ class PrefetchPlan(unittest.TestCase):
         self.assertEqual(chain_next, {})
 
 
+class PrefillRead(EngramLookup):
+    """Prefill-sized lookups: the optional advise-ahead and the stall log never change what is returned."""
+
+    def setUp(self):
+        super().setUp()
+        self._pf_save = (B._ADVISE_PREFILL, B._PF_LOG, B._ADVISE_MAX_ROWS)
+
+    def tearDown(self):
+        B._ADVISE_PREFILL, B._PF_LOG, B._ADVISE_MAX_ROWS = self._pf_save
+        super().tearDown()
+
+    def _ids(self):
+        return np.random.default_rng(5).integers(0, ROWS, size=(1, 40, 6)).astype(np.int64)      # n = 40 > 16: a prefill-sized lookup
+
+    def test_advise_ahead_and_stall_log_leave_the_values_alone(self):
+        ids = self._ids()
+        for advise in (False, True):
+            B._ADVISE_PREFILL, B._PF_LOG, B._ADVISE_MAX_ROWS = advise, True, 8
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.tbl.prefetch(ids)
+                got = np.array(self.tbl(ids))
+            np.testing.assert_array_equal(got, self._expect(ids))
+            out = err.getvalue()
+            self.assertEqual(out.count("[ENGRAM-PF] layers.1.engram.embed.weight rows="), 1)
+            self.assertIn("wait_ms=", out)
+            self.assertIn("read_ms=", out)
+
+    def test_log_is_silent_by_default_and_for_decode_sized_lookups(self):
+        B._PF_LOG = False
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.tbl.prefetch(self._ids())
+            self.tbl(self._ids())
+        self.assertEqual(err.getvalue(), "")
+        B._PF_LOG = True
+        ids = np.array([[[3, 4, 3, 4]]], dtype=np.int64)                                         # n = 1: decode-sized
+        with redirect_stderr(err):
+            self.tbl.prefetch(ids)
+            self.tbl(ids)
+        self.assertNotIn("[ENGRAM-PF]", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

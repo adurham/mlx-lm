@@ -307,3 +307,46 @@ def test_indexer_dump_is_inert_by_default_and_captures_source_layers(monkeypatch
     monkeypatch.setattr(H, "_DUMP_MAX_CALLS", 5)
     H.hierarchical_topk_prod(q, k, w, lens, 64, 8, 256, 80, 16, cand_mask=cmask)
     assert len(list(tmp_path.iterdir())) == 1
+
+
+# ------------------------------------------- gathered exact kernel (plumbing)
+@pytest.mark.parametrize("with_mask", [False, True])
+def test_exact_kernel_plumbing_matches_the_streamed_pass(monkeypatch, with_mask):
+    """Column gather, visibility / candidate masking, one top-k and the position-order sort of the one-dispatch exact pass, with the Metal kernel replaced by its MLX reference expression (the kernel
+    itself is checked on a Studio by depth/idx_exact_bench.py): same top-k values and indices as the streamed pass."""
+    from mlx_lm.models.deepseek_v41 import indexer_exact_kernel as EK
+
+    n, nb, h, d, kk, block = 48, 1536, 8, 64, 64, 8
+    q, keys, w = _inputs(31, n=n, nb=nb, h=h, d=d)
+    lens = (mx.arange(n)[:, None] + (nb - n + 1)).astype(mx.int32)
+    bm = H.coarse_block_scores(q, keys, w, lens, block=block, strip=256)
+    blocks = H.top_blocks(bm, 80, block_size=block)
+    cmask = None
+    if with_mask:
+        cmask = mx.array(np.random.default_rng(4).random((1, n, nb)) < 0.6)
+    monkeypatch.setattr(H, "_EXACT_KERNEL", False)
+    ref_v, ref_i = H.exact_rescore_streaming(q, keys, w, lens, blocks, strip=80, k=kk, block=block, col_mask=cmask)
+    monkeypatch.setattr(H, "_EXACT_KERNEL", True)
+    monkeypatch.setattr(EK, "supported", lambda *a: True)
+    monkeypatch.setattr(EK, "scores_gathered", EK.reference)
+    got_v, got_i = H.exact_rescore_streaming(q, keys, w, lens, blocks, strip=80, k=kk, block=block, col_mask=cmask)
+    mx.eval(ref_v, ref_i, got_v, got_i)
+    assert got_v.shape == ref_v.shape == (1, n, kk) and got_i.dtype == mx.int32
+    assert np.array_equal(np.array(got_i), np.array(ref_i))
+    a, b = np.array(got_v), np.array(ref_v)
+    assert np.array_equal(np.isfinite(a), np.isfinite(b))
+    assert np.allclose(a[np.isfinite(a)], b[np.isfinite(b)], rtol=1e-5, atol=1e-5)
+
+
+def test_exact_kernel_guard_keeps_unsupported_shapes_on_the_streamed_pass(monkeypatch):
+    """Off by default; on, an unsupported shape (here: h = 8, not the kernel's 32 heads) or a candidate set smaller than k still runs the streamed pass."""
+    n, nb = 16, 512
+    q, keys, w = _inputs(32, n=n, nb=nb, h=8, d=64)
+    lens = (mx.arange(n)[:, None] + (nb - n + 1)).astype(mx.int32)
+    blocks = H.top_blocks(H.coarse_block_scores(q, keys, w, lens, block=8, strip=128), 12, block_size=8)
+    assert H._EXACT_KERNEL is False
+    monkeypatch.setattr(H, "_EXACT_KERNEL", True)
+    v, i = H.exact_rescore_streaming(q, keys, w, lens, blocks, strip=64, k=16, block=8)
+    mx.eval(v, i)
+    assert tuple(v.shape) == (1, n, 16)
+    assert not H._exact_kernel_ok(q, keys, blocks, 16, 8)

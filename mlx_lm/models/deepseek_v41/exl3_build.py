@@ -178,6 +178,12 @@ _ENGRAM_READ = os.environ.get("DSV41_ENGRAM_READ", "coarse")
 _ENGRAM_SLICES = int(os.environ.get("DSV41_ENGRAM_SLICES", "64"))
 #: decode / verify lookups read ~100 unique rows: 16 slices (32 pool tasks) measured fastest standalone (1.45 ms vs 1.85 ms at 64) and in situ (2.87 vs 3.14 ms); prefill keeps 64.
 _ENGRAM_SLICES_SMALL = int(os.environ.get("DSV41_ENGRAM_SLICES_SMALL", "16"))
+#: Deep-context PREFILL lookups read ~44K unique rows per table (x weight + scale = ~88K small preads) and the layer-1 lookup WAITS ~0.4 s for them: the 32-thread pool keeps 32 preads in flight (~350K reads/s on the
+#: Studio SSD). DSV41_ENGRAM_POOL_WORKERS deepens that queue; DSV41_ENGRAM_ADVISE_PREFILL=1 (default off) first asks the kernel for every row of a big lookup (F_RDADVISE / posix_fadvise from 16 pool tasks queued
+#: ahead of the reads) so the SSD works on all of them at once; DSV41_ENGRAM_PF_LOG=1 prints one "[ENGRAM-PF] ... wait_ms= age_ms= read_ms=" line per prefill lookup (wait = how long the layer stalled).
+_ENGRAM_POOL_WORKERS = int(os.environ.get("DSV41_ENGRAM_POOL_WORKERS", "32") or 32)
+_ADVISE_PREFILL = os.environ.get("DSV41_ENGRAM_ADVISE_PREFILL", "0") == "1"
+_PF_LOG = os.environ.get("DSV41_ENGRAM_PF_LOG", "0") == "1"
 
 
 #: DSV41_ENGRAM_ADVISE=0 disables the advise + serial-pread read below. A decode-sized lookup (~100 unique rows) of the FIRST engram table (needed ~1 ms after its prefetch, so the read latency is
@@ -218,7 +224,7 @@ def _engram_pool():
     global _ENGRAM_POOL
     if _ENGRAM_POOL is None:
         from concurrent.futures import ThreadPoolExecutor
-        _ENGRAM_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="engram")
+        _ENGRAM_POOL = ThreadPoolExecutor(max_workers=max(1, _ENGRAM_POOL_WORKERS), thread_name_prefix="engram")
     return _ENGRAM_POOL
 
 
@@ -595,6 +601,17 @@ class LazyEngramTable(nn.Module):
             return False
         return True
 
+    def _advise_slice(self, uniq: np.ndarray, lo: int, hi: int) -> None:
+        """Ask the kernel for rows ``uniq[lo:hi]`` of both tensors (best effort: an error just ends the slice)."""
+        fw, bw, ww = self._loc(self._w)
+        fs, bs, ws = self._loc(self._s)
+        try:
+            for r in uniq[lo:hi].tolist():
+                _ADVISE(fw, bw + r * ww, ww)
+                _ADVISE(fs, bs + r * ws, ws)
+        except OSError:
+            pass
+
     def _read_serial(self, uniq: np.ndarray):
         """The rows with plain preadv calls in the calling thread (after ``_advise_rows`` the pages are on their way / already resident)."""
         fw, bw, ww = self._loc(self._w)
@@ -625,14 +642,21 @@ class LazyEngramTable(nn.Module):
         if urgent and _ENGRAM_ADVISE and idx.shape[1] <= 16 and len(uniq) <= _ADVISE_MAX_ROWS and self._advise_rows(uniq):
             self._pending = (idx.tobytes(), uniq, None)          # no future: __call__ reads the (advised) rows itself
             return
-        self._pending = (idx.tobytes(), uniq, _engram_pool().submit(self._timed_read, uniq))
+        pool = _engram_pool()
+        if _ADVISE_PREFILL and _ADVISE is not None and len(uniq) > _ADVISE_MAX_ROWS:
+            k = min(16, len(uniq))
+            step = -(-len(uniq) // k)
+            for i in range(k):
+                pool.submit(self._advise_slice, uniq, i * step, min((i + 1) * step, len(uniq)))
+        self._pending = (idx.tobytes(), uniq, pool.submit(self._timed_read, uniq))
 
     def __call__(self, indices) -> mx.array:
         idx = np.asarray(indices, dtype=np.int64)
         flat = idx.reshape(-1)
         pend, self._pending = self._pending, None
-        if _ENGRAM_STATS:
+        if _ENGRAM_STATS or _PF_LOG:
             t_call = time.perf_counter()
+        pf = None
         if pend is not None and pend[0] == idx.tobytes():
             uniq = pend[1]
             if pend[2] is None:
@@ -640,14 +664,18 @@ class LazyEngramTable(nn.Module):
                 self._t_done = time.perf_counter()
                 kind = "adv"
             else:
-                if _ENGRAM_STATS:
+                if _ENGRAM_STATS or _PF_LOG:
                     done = pend[2].done()
                 (w_np, s_np) = pend[2].result()
                 kind = "pend_done" if (_ENGRAM_STATS and done) else "pend_wait"
+                if _PF_LOG and idx.shape[1] > 16:
+                    pf = (int(done), (time.perf_counter() - t_call) * 1e3, (t_call - self._t_prefetch) * 1e3, (self._t_done - self._t_prefetch) * 1e3)
         else:
             uniq = np.unique(flat)
             w_np, s_np = self._read(uniq)
             kind = "sync"
+        if pf is not None:
+            print("[ENGRAM-PF] %s rows=%d n=%d done=%d wait_ms=%.1f age_ms=%.1f read_ms=%.1f" % ((self._w, len(uniq), idx.shape[1]) + pf), file=sys.stderr, flush=True)
         if _ENGRAM_STATS and idx.shape[1] <= 16:
             arm = getattr(self, "_arm", -1)
             sts = self.__dict__.setdefault("_stats", {})

@@ -160,6 +160,11 @@ LAG_EXACT = env_depth("DSV41_LAG_EXACT", 0)      # exact_rescore_streaming: [b, 
 _FUSED_COARSE = env_depth("DSV41_HIER_FUSED_COARSE", 0) > 0
 _FUSED_ROWS = max(16, env_depth("DSV41_HIER_FUSED_ROWS", 64))
 
+# Gathered exact kernel (DSV41_HIER_EXACT_KERNEL=1, default OFF): the exact re-score pass of every index layer (source and consumer) in ONE dispatch (indexer_exact_kernel.py: keys read straight from the
+# bf16 pool by column index, 32 head dot products in registers) instead of ~22 strips that each gather a [n, c, 128] fp32 key tensor (2 GB per layer), score it with an einsum chain and merge a running
+# top-k behind a blocking evaluation. Same fp32 arithmetic, different summation order (relative ~1e-7): the selection only differs at exact ties.
+_EXACT_KERNEL = env_depth("DSV41_HIER_EXACT_KERNEL", 0) > 0
+
 # Real-data capture (DSV41_DUMP_INDEXER_DIR=/path, diagnostic, default OFF, never set in production): the first DSV41_DUMP_INDEXER_MAX_CALLS (4) full-pool SOURCE-layer calls (no candidate mask, at least
 # DSV41_DUMP_INDEXER_MIN_ROWS (512) rows and DSV41_DUMP_INDEXER_MIN_KEYS (200000) keys, i.e. the deep delta prefill's L02/L08/L14/L20) write their real inputs and the production selection to
 # <dir>/src<i>_n<rows>_nb<keys>_pid<pid>.npz (q32 fp32 [1,n,h,d], index_k bf16 [1,nb,d], w32 [1,n,h], lens [n,1], top_v / top_i [1,n,k], meta [k, block, overfetch]) for offline recall and
@@ -569,6 +574,39 @@ def candidate_mask_from_block_maxima(block_maxima: mx.array, lens: mx.array,
 # --------------------------------------------------------------------------
 # 3. exact re-score, streamed
 # --------------------------------------------------------------------------
+def _exact_kernel_ok(q32: mx.array, index_k: mx.array, blocks: mx.array, k: int, block: int) -> bool:
+    """Shapes / dtypes the gathered exact kernel is written for (one batch row, 32 x 128 index heads, fp32 q, bf16 pool, at least k candidate columns)."""
+    from . import indexer_exact_kernel as _EK
+
+    bsz, n, h, d = q32.shape
+    kk = min(max(0, int(k)), index_k.shape[1])
+    return bool(bsz == 1 and n > 0 and _EK.supported(h, d, q32.dtype, index_k.dtype) and blocks.shape[-1] * max(1, int(block)) >= max(kk, 1))
+
+
+def _exact_rescore_kernel(q32: mx.array, index_k: mx.array, w32: mx.array, lens: mx.array, blocks: mx.array, k: int, block: int,
+                          col_mask: mx.array | None):
+    """:func:`exact_rescore_streaming` through the gathered exact kernel: every candidate column of every row scored in one dispatch, one top-k."""
+    from . import indexer_exact_kernel as _EK
+
+    _b, n, _h, _d = q32.shape
+    nb = index_k.shape[1]
+    kk = min(max(0, int(k)), nb)
+    block = max(1, int(block))
+    kb = blocks.shape[-1]
+    gcols = (blocks[0][..., None] * block + mx.arange(block, dtype=mx.int32)).reshape(n, kb * block)   # [n, C] global columns
+    safe = mx.minimum(mx.maximum(gcols, 0), nb - 1)
+    s = _EK.scores_gathered(q32[0], w32[0], mx.squeeze(index_k, axis=0), safe)                      # [n, C] fp32
+    vis = (gcols < lens) & (gcols < nb)
+    if col_mask is not None:
+        vis = vis & mx.take_along_axis(col_mask[0], safe, axis=1)
+    s = mx.where(vis, s, NEG_INF)
+    part = mx.argpartition(-s, kk - 1, axis=-1)[..., :kk]
+    best_v = mx.take_along_axis(s, part, axis=-1)
+    best_i = mx.take_along_axis(gcols, part, axis=-1)
+    order = mx.argsort(best_i, axis=-1)                                                              # position order, like the streamed pass
+    return mx.take_along_axis(best_v, order, axis=-1)[None], mx.take_along_axis(best_i, order, axis=-1)[None]
+
+
 def exact_rescore_streaming(q32: mx.array, index_k: mx.array, w32: mx.array,
                             lens: mx.array, blocks: mx.array,
                             strip: int = HIER_STRIP, k: int = 512,
@@ -595,6 +633,9 @@ def exact_rescore_streaming(q32: mx.array, index_k: mx.array, w32: mx.array,
     kb = blocks.shape[-1]
     if kb == 0 or kk == 0:
         return best_v, best_i
+
+    if _EXACT_KERNEL and _exact_kernel_ok(q32, index_k, blocks, k, block):
+        return _exact_rescore_kernel(q32, index_k, w32, lens, blocks, k, block, col_mask)
 
     block = max(1, int(block))
     bp = max(1, int(strip) // block)
