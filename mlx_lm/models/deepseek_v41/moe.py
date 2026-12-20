@@ -241,6 +241,18 @@ class ClampedSwiGLU(nn.Module):
         return (nn.silu(gate) * x).astype(out_dtype)
 
 
+_GATE_COMPILE = os.environ.get("DSV41_GATE_COMPILE", "0") == "1"
+
+
+def _gate_scores(logits, temp, bias):
+    s = mx.sqrt(nn.softplus(logits / temp))
+    return s, -(s + bias)
+
+
+_gate_scores_c = mx.compile(_gate_scores)
+_GATE_SEEN = [False]
+
+
 class Gate(nn.Module):
     def __init__(self, args: ModelArgs, n_experts: int | None = None,
                  topk: int | None = None):
@@ -272,6 +284,22 @@ class Gate(nn.Module):
         """x [tokens, dim]; image_mask [tokens] bool, True inside image spans
         (selects ``bias_vl``, reference ``Gate.forward``). ``policy`` (body gate only,
         see ``RoutePolicy``) reduces the experts each row keeps."""
+        if _GATE_COMPILE and self.score_func not in ("softmax", "sigmoid") and image_mask is None:
+            # DSV41_GATE_COMPILE=1 (default OFF, bit-exact): divide -> softplus -> sqrt -> + bias -> negate is five dependent elementwise launches on every MoE layer's critical path, right before the top-k;
+            # ONE compiled kernel returns both the scores and the negated biased scores (the same ops in the same order, so the same bits; tests/test_dsv41_gate_compile.py).
+            if not _GATE_SEEN[0]:                    # engagement proof for a lane arm: printed once per process, the first time the compiled router really runs
+                _GATE_SEEN[0] = True
+                import sys
+                print("[DSV41] router gate compile ACTIVE (DSV41_GATE_COMPILE=1): score -> bias -> negate in one kernel", file=sys.stderr, flush=True)
+            scores, neg_biased = _gate_scores_c(x.astype(mx.float32) @ self._weight32().T, self.gate_temp, self.bias)
+            indices = mx.argpartition(neg_biased, self.topk - 1, axis=-1)[..., :self.topk]
+            weights = mx.take_along_axis(scores, indices, axis=-1)
+            if policy is not None and policy.applies(layer_id, self.topk) and self.norm_topk_prob and self.topk > 1:
+                return self._cut(policy, weights, indices, scores + self.bias)
+            if self.norm_topk_prob and self.topk > 1:
+                weights = weights / (mx.sum(weights, axis=-1, keepdims=True) + 1e-20)
+            weights = weights * self.route_scale
+            return weights, indices
         scores = (x.astype(mx.float32) @ self._weight32().T) / self.gate_temp
         if self.score_func == "softmax":
             scores = mx.softmax(scores, axis=-1)

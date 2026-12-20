@@ -34,6 +34,8 @@ class RMSNorm(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         if _COMPILE:
+            if _RMS_SPLIT:
+                return _rms_split(x, self.weight, self.eps)
             return _rms_c(x, self.weight, self.eps)
         return _rms(x, self.weight, self.eps)
 
@@ -44,6 +46,39 @@ def _rms(x, weight, eps):
     var = mx.mean(mx.square(xf), axis=-1, keepdims=True)
     xf = xf * mx.rsqrt(var + eps)
     return (weight * xf).astype(dtype)
+
+
+# --- RMSNorm in 3 launches instead of 4 (DSV41_RMS_SPLIT=1, default OFF, bit-exact) ----------------------------------------------------------------------------------------
+# ``_rms_c`` compiles to  AsType -> Square -> Sum -> Compiled(tail):  the fp32 cast feeds BOTH the square and the tail multiply, so MLX's fusion keeps the cast + square apart (4 launches, seven
+# of them on a plain layer's 102-launch dependent chain). Split by value instead: the front (cast + square) is its own compiled kernel, the Sum is the same primitive as before, and the tail
+# recomputes the cast from x (the identical value, so no op is reordered) and folds in ``mean``'s final ``* reciprocal(n)`` -- ``mx.mean`` IS ``sum * reciprocal(n)`` (checked: it differs from
+# ``sum / n``). Same arithmetic in the same order, one kernel fewer per norm; tests/test_dsv41_rms_split.py compares the two bit for bit on CPU and on a Studio's Metal GPU.
+_RMS_SPLIT = os.environ.get("DSV41_RMS_SPLIT", "0") == "1"
+
+
+def _rms_front(x):
+    return mx.square(x.astype(mx.float32))
+
+
+def _rms_tail(x, s, weight, eps):
+    var = s * mx.reciprocal(mx.array(float(x.shape[-1]), dtype=mx.float32))
+    xf = x.astype(mx.float32) * mx.rsqrt(var + eps)
+    return (weight * xf).astype(x.dtype)
+
+
+_rms_front_c = mx.compile(_rms_front)
+_rms_tail_c = mx.compile(_rms_tail)
+
+
+_RMS_SPLIT_SEEN = [False]
+
+
+def _rms_split(x, weight, eps):
+    if not _RMS_SPLIT_SEEN[0]:                       # engagement proof for a lane arm: printed once per process, the first time the split path really runs
+        _RMS_SPLIT_SEEN[0] = True
+        import sys
+        print("[DSV41] RMSNorm split ACTIVE (DSV41_RMS_SPLIT=1): cast+square fused, 3 launches per norm", file=sys.stderr, flush=True)
+    return _rms_tail_c(x, mx.sum(_rms_front_c(x), axis=-1, keepdims=True), weight, eps)
 
 
 def rope_freqs(dim: int, original_seq_len: int, base: float, factor: float,
