@@ -41,7 +41,7 @@ import mlx.nn as nn
 from .config import ModelArgs
 from .hyper_connections import hc_mixes, hc_post, hc_pre, make_identity_pre_mix
 from .fakequant import fake_quant_fp8_ue8m0
-from .layers import RMSNorm, cos_sin_at, rope_freqs, rope_tail
+from .layers import RMSNorm, cos_sin_rows, ring_slots, rope_tail, shared_rope_freqs
 from .moe import ClampedSwiGLU, Gate, SharedExpert
 from mlx_lm.models.switch_layers import SwitchGLU
 
@@ -72,7 +72,7 @@ class DraftWindow:
         b, l, _ = kv.shape
         pos = self.n_ctx
         keep = min(l, self.window)
-        slots = (pos + l - keep + mx.arange(keep)) % self.window
+        slots = ring_slots(pos + l - keep, keep, self.window)         # memoized: the three stages append at the same position
         self.win_kv[:, slots] = kv[:, l - keep:].astype(self.dtype)
         self.n_ctx = pos + l
         return self.win_kv
@@ -83,7 +83,7 @@ class DraftWindow:
         if wp == 0:
             return self.win_kv[:, :0]
         first = self.n_ctx - wp
-        slots = (first + mx.arange(wp)) % self.window
+        slots = ring_slots(first, wp, self.window)                    # memoized across the three stages
         return self.win_kv[:, slots]
 
 
@@ -117,13 +117,15 @@ class DraftAttention(nn.Module):
         self._rope = (args.rope_head_dim, 0, args.rope_theta, args.rope_factor,
                       args.beta_fast, args.beta_slow)
         # ONE frequency vector (was a [2*end_pos, 32] cos/sin table per stage).
-        self._freqvec = rope_freqs(*self._rope)
+        # One array per distinct parameter set, shared by every layer / stage (and with it the memoized cos/sin of a position range, as in attention.py): the three draft stages used to build the same
+        # [n, 32] cos / sin three to six times per round (an Arange, a cast, a multiply, a cos and a sin each).
+        self._freqvec = shared_rope_freqs(*self._rope)
 
     def _kv(self, x: mx.array, start: int):
         rd = self.rope_head_dim
         n = x.shape[1]
         # Context KV rows: exactly positions [start, start + n).
-        c, s = cos_sin_at(self._freqvec, mx.arange(start, start + n))
+        c, s = cos_sin_rows(self._freqvec, start, start + n)
         kv = self.kv_norm(self.wkv(x))
         kv = rope_tail(kv, rd, c, s)
         return fake_quant_fp8_ue8m0(kv, 32)      # reference act_quant on draft KV
@@ -143,7 +145,7 @@ class DraftAttention(nn.Module):
         q = self.wq_b(qr).reshape(b, l, self.n_heads, self.head_dim)
         # Block rows are bidirectional at positions [start, start + l); the
         # same positions the block KV is written at, computed on demand.
-        c_blk, s_blk = cos_sin_at(self._freqvec, mx.arange(start, start + l))
+        c_blk, s_blk = cos_sin_rows(self._freqvec, start, start + l)
         q = rope_tail(q, rd, c_blk, s_blk)
         kv_blk = self._kv(x, start)
 

@@ -396,6 +396,124 @@ class Exl3GroupedStack(nn.Module):
         return y.reshape(x.shape[:-2] + (len(g.lins), g.outs[0])).astype(x.dtype)
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+# Affine dense mode (DSV41_DENSE=affineN, the lane's default) -- the launch diet the EXL3 path already has.
+#
+# Every dense projection of an affine build is an ``AffineProj``: cast to fp16, ONE ``quantized_matmul``, cast back = 3 launches, and the grouped ``wo_a`` is a Python loop of them (4 groups per rank in the body,
+# 8 in the draft head: 4 launches per group + a stack). ``_fuse_block`` (below) only ran for ``DENSE_MODE == "exl3"``, so on the affine lane the same-input projections (wq_a + wkv + the compressor's wkv / wgate;
+# wq_b + the indexer's wq_b; the shared expert's w1 + w3) each paid their own cast / matmul / cast, and wo_a paid 4g + 1. A decode round launches ~9.6K dispatches and a tiny dependent one costs ~5-8 us on
+# the critical path (the uncensor hook's 310 tiny ops measure 5.0 ms), so each one removed is worth that.
+#
+# DSV41_AFFINE_FUSE=1 (default OFF): (a) same-input members share ONE cast, ONE quantized_matmul over their out-dim-concatenated weights and ONE cast back; (b) wo_a is ONE ``gather_qmm`` (batch = groups). Only for
+# rows <= 16 (decode / verify / draft); prefill keeps the members' own calls. Bit-identical by construction: a quantized_matmul computes every output column from its own weight row with the same K reduction
+# whatever N is (``_affine_same_kernel`` only fuses members that run the same kernel variant alone and fused), and the members' weights become zero-copy row slices of the fused arrays, so memory does not grow.
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+_AFFINE_FUSE = os.environ.get("DSV41_AFFINE_FUSE", "0") == "1"
+_AFFINE_ROWS = 16
+
+
+def _affine_k(m) -> int:
+    """In-features of an ``AffineProj`` (its packed weight holds ``32 // bits`` values per uint32)."""
+    return int(m._q[0].shape[-1]) * 32 // int(m._bits)
+
+
+def _affine_same_kernel(members) -> bool:
+    """True when the fused ``quantized_matmul`` runs the SAME Metal kernel variant as each member alone: one (bits, group, K), K % 512 == 0 and every out-dim % 8 == 0 (``qmv_fast``'s contract, so the
+    members are not on the slower general ``qmv`` while the fused matrix is on ``qmv_fast``)."""
+    m0 = members[0]
+    k = _affine_k(m0)
+    return k % 512 == 0 and all(
+        m._bits == m0._bits and m._group == m0._group and _affine_k(m) == k and int(m.out_features) % 8 == 0 for m in members)
+
+
+class AffineFusedGroup:
+    """Several same-input ``AffineProj`` evaluated by ONE ``quantized_matmul`` for rows <= 16 (the affine twin of ``Exl3FusedGroup``).
+
+    The concatenated (weight, scales, biases) are the master copy; every member's ``_q`` is re-pointed at a zero-copy row slice of them and the members' old buffers are released with their last reference.
+    ``member_out`` computes the whole group on the first member's call for an input array and serves the other members' slices from the cache (keyed by the input array's IDENTITY: the model passes the same
+    ``x`` to every member of a group)."""
+
+    def __init__(self, members) -> None:
+        m0 = members[0]
+        self.members = list(members)
+        self.bits, self.group = m0._bits, m0._group
+        w = mx.concatenate([m._q[0] for m in members], axis=0)
+        s = mx.concatenate([m._q[1] for m in members], axis=0)
+        b = mx.concatenate([m._q[2] for m in members], axis=0)
+        mx.eval(w, s, b)
+        self.q = (w, s, b)
+        self.bounds = [0]
+        for m in members:
+            self.bounds.append(self.bounds[-1] + int(m.out_features))
+        for i, m in enumerate(self.members):
+            a, c = self.bounds[i], self.bounds[i + 1]
+            m._q = (w[a:c], s[a:c], b[a:c])
+        mx.eval(*[t for m in self.members for t in m._q])
+        self._x_key = None
+        self._y = None
+
+    def member_out(self, i: int, x: mx.array, member) -> mx.array:
+        if x.size // x.shape[-1] > _AFFINE_ROWS:
+            return member(x)
+        if self._x_key is not x:
+            y = mx.quantized_matmul(x.astype(mx.float16), *self.q, transpose=True, group_size=self.group, bits=self.bits)
+            self._y = y.astype(x.dtype)
+            self._x_key = x
+        return self._y[..., self.bounds[i]:self.bounds[i + 1]]
+
+
+class AffineMember(nn.Module):
+    """One projection of an ``AffineFusedGroup`` (what ``_fuse_block_affine`` puts where the ``AffineProj`` was)."""
+
+    def __init__(self, group: AffineFusedGroup, i: int) -> None:
+        super().__init__()
+        self._g, self._i = group, i
+        self._lin = group.members[i]
+        self.out_features = int(self._lin.out_features)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self._g.member_out(self._i, x, self._lin)
+
+
+def _affine_grouped_ok(mods) -> bool:
+    m0 = mods[0]
+    shape = tuple(m0._q[0].shape)
+    return len(mods) >= 2 and all(m._bits == m0._bits and m._group == m0._group and tuple(m._q[0].shape) == shape for m in mods)
+
+
+#: rows up to which the batched wo_a is BIT-IDENTICAL to the per-group loop on Metal (probed on a Studio, 24 dtype x row cases: ``quantized_matmul`` over stacked weights [g, N, K'] differs from the loop by exactly 0
+#: for rows 1-8 and only at 16, where the kernel family changes; ``gather_qmm`` differs in 20 of the 24, so it is NOT used). Decode / verify / draft are 1-5 rows.
+_AFFINE_GROUPED_ROWS = 8
+
+
+class AffineGroupedProj(nn.Module):
+    """Grouped block-diagonal ``wo_a`` over ``AffineProj`` members as ONE batched ``quantized_matmul`` (batch = groups) for rows <= 8: x [..., g, d_in] -> [..., g, d_out]. The members' own weights become views of the
+    stacked tensors, so everything above 8 rows (prefill) loops over them exactly as ``_Grouped`` does. 3 launches (strided cast-in, matmul, strided cast-out) instead of 4g + 1."""
+
+    def __init__(self, mods) -> None:
+        super().__init__()
+        self._mods = list(mods)
+        self._bits, self._group = mods[0]._bits, mods[0]._group
+        w = mx.stack([m._q[0] for m in mods])
+        s = mx.stack([m._q[1] for m in mods])
+        b = mx.stack([m._q[2] for m in mods])
+        mx.eval(w, s, b)
+        self._stack = (w, s, b)
+        for i, m in enumerate(self._mods):
+            m._q = (w[i], s[i], b[i])
+        mx.eval(*[t for m in self._mods for t in m._q])
+
+    def __call__(self, x: mx.array) -> mx.array:
+        g, d = int(x.shape[-2]), int(x.shape[-1])
+        rows = x.size // (g * d)
+        if rows > _AFFINE_GROUPED_ROWS or g != len(self._mods):
+            outs = [m(x[..., i, :]) for i, m in enumerate(self._mods)]
+            return mx.stack(outs, axis=-2).astype(x.dtype)
+        xb = x.reshape(rows, g, d).transpose(1, 0, 2).astype(mx.float16)                       # [g, rows, d_in]
+        y = mx.quantized_matmul(xb, *self._stack, transpose=True, group_size=self._group, bits=self._bits)   # [g, rows, d_out]
+        return y.transpose(1, 0, 2).reshape(x.shape[:-1] + (int(y.shape[-1]),)).astype(x.dtype)
+
+
 _FUSE_GROUPS = os.environ.get("DSV41_FUSE_GROUPS", "1") == "1"
 _GROUPS = (
     ("attn.wq_a", "attn.wkv", "attn.compressor.wkv", "attn.compressor.wgate"),
@@ -436,6 +554,46 @@ def _fuse_block(blk: nn.Module, pre: str, ck: Exl3Checkpoint) -> int:
             blk.attn.wo_a = Exl3GroupedStack(Exl3FusedGroup(lins))
             n += len(lins)
     return n
+
+
+def _fuse_block_affine(blk: nn.Module) -> int:
+    """The affine twin of ``_fuse_block`` (``DSV41_AFFINE_FUSE=1``): same-input ``AffineProj`` members share one quantized_matmul, ``wo_a`` becomes one ``gather_qmm``. Returns the number of projections
+    folded (0 = nothing eligible). Members that would not run the same kernel variant fused as alone stay as they are."""
+    n = 0
+
+    def get(path):
+        obj = blk
+        for p in path.split("."):
+            obj = getattr(obj, p, None)
+            if obj is None:
+                return None
+        return obj
+
+    for names in _GROUPS:
+        present = [(nm, get(nm)) for nm in names]
+        present = [(nm, m) for nm, m in present if isinstance(m, AffineProj)]
+        by_k: dict = {}
+        for nm, m in present:
+            by_k.setdefault((m._bits, m._group, _affine_k(m)), []).append((nm, m))
+        for members in by_k.values():
+            if len(members) < 2 or not _affine_same_kernel([m for _, m in members]):
+                continue
+            grp = AffineFusedGroup([m for _, m in members])
+            for i, (nm, _) in enumerate(members):
+                _set(blk, nm, AffineMember(grp, i))
+            n += len(members)
+    attn = getattr(blk, "attn", None)
+    wo = getattr(attn, "wo_a", None)
+    if isinstance(wo, _Grouped) and wo._mods and all(isinstance(m, AffineProj) for m in wo._mods) and _affine_grouped_ok(wo._mods):
+        attn.wo_a = AffineGroupedProj(wo._mods)
+        n += len(wo._mods)
+    _AFFINE_FOLDED[0] += n
+    _AFFINE_FOLDED[1] += 1 if n else 0
+    return n
+
+
+#: [projections folded, blocks touched] since process start: the engagement counter of DSV41_AFFINE_FUSE, printed once by ``build_mtp`` (the last thing the loader builds) so a lane arm can prove the flag reached the runner.
+_AFFINE_FOLDED = [0, 0]
 
 
 def _block_bounds(n: int, rank: int, world: int, label: str, key: str) -> tuple[int, int]:
@@ -1038,7 +1196,12 @@ def build_block(ck: Exl3Checkpoint, args: ModelArgs, layer_id: int, *,
     if shared_tp:
         blk.ffn.shared_sharded = True
 
-    fused = _fuse_block(blk, pre, ck) if (_FUSE_GROUPS and DENSE_MODE == "exl3") else 0
+    if _FUSE_GROUPS and DENSE_MODE == "exl3":
+        fused = _fuse_block(blk, pre, ck)
+    elif _AFFINE_FUSE and DENSE_MODE.startswith("affine"):
+        fused = _fuse_block_affine(blk)
+    else:
+        fused = 0
 
     if blk.engram is not None:
         if native is None:
@@ -1198,6 +1361,11 @@ def build_mtp(ck: Exl3Checkpoint, args: ModelArgs, *, rank: int = 0, world: int 
                 _set(stage, tail, _dense(ck, g))
         if _FUSE_GROUPS and DENSE_MODE == "exl3":
             _fuse_block(stage, pre, ck)
+        elif _AFFINE_FUSE and DENSE_MODE.startswith("affine"):
+            _fuse_block_affine(stage)
+    if _AFFINE_FUSE:
+        print(f"[DSV41] affine dense fuse (DSV41_AFFINE_FUSE=1, DENSE_MODE={DENSE_MODE}): {_AFFINE_FOLDED[0]} projections folded in {_AFFINE_FOLDED[1]} blocks "
+              f"(body + draft stages, this process)", file=sys.stderr, flush=True)
 
     expected = {k for k, _ in tree_flatten(head.parameters())}
     have = {}
