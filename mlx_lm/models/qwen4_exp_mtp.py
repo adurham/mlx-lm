@@ -37,9 +37,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx.utils import tree_flatten
-
-from .cache import ArraysCache, KVCache
+from .cache import KVCache
 from .qwen4_moe import (
     BatchQSAKVCache,
     ModelArgs as Qwen4MoeModelArgs,
@@ -826,7 +824,7 @@ class Qwen4VerifyTransaction:
         try:
             if kept < block_size:
                 rejected = block_size - kept
-                for layer, cache, snap, wrapper in zip(
+                for _layer, cache, snap, wrapper in zip(
                     self._inner.layers,
                     self.caches,
                     self._snapshots,
