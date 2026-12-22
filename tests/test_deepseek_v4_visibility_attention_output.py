@@ -38,7 +38,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_lm.models import deepseek_v4 as dsv4
-from mlx_lm.models.base import create_causal_mask
+from mlx_lm.layers.attention import create_causal_mask
 
 from _dsv4_torch_reference import (
     IMAGE,
@@ -309,7 +309,7 @@ class TestLocalAttentionOutputMatchesOracle(unittest.TestCase):
             )
             mx.eval(vis)
 
-            from mlx_lm.models.base import scaled_dot_product_attention as sdpa
+            from mlx_lm.layers.attention import scaled_dot_product_attention as sdpa
 
             on = sdpa(q, kv, kv, cache=None, scale=scale, mask=vis, sinks=sinks)
             off = sdpa(

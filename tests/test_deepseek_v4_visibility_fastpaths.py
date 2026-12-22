@@ -32,7 +32,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_lm.models import deepseek_v4 as dsv4
-from mlx_lm.models.base import create_causal_mask
+from mlx_lm.layers.attention import create_causal_mask
 
 from test_deepseek_v4_visibility_attention_output import (
     MAX_IMAGE_TOKENS,

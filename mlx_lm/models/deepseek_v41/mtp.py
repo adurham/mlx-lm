@@ -43,7 +43,7 @@ from .hyper_connections import hc_mixes, hc_post, hc_pre, make_identity_pre_mix
 from .fakequant import fake_quant_fp8_ue8m0
 from .layers import RMSNorm, cos_sin_rows, ring_slots, rope_tail, shared_rope_freqs
 from .moe import ClampedSwiGLU, Gate, SharedExpert
-from mlx_lm.models.switch_layers import SwitchGLU
+from mlx_lm.layers.moe import SwitchGLU
 
 import os
 

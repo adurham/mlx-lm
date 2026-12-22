@@ -289,9 +289,7 @@ class PrefillRead(EngramLookup):
         ids = self._ids()
         save = B._CGATHER
         try:
-            B._CGATHER = True
-            if B._cgather_lib() is None:
-                self.skipTest("no C compiler on this host")
+            B._CGATHER = True            # without a C compiler the reader falls back to the Python loop: same bytes either way
             self.tbl.prefetch(ids)
             np.testing.assert_array_equal(np.array(self.tbl(ids)), self._expect(ids))            # prefill-sized (n=40), through the C path
             uniq = np.unique(ids.reshape(-1))

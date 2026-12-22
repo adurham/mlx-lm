@@ -32,7 +32,7 @@ import mlx.core as mx
 import numpy as np
 import torch
 from mlx_lm.models import deepseek_v4 as dsv4
-from mlx_lm.models.base import create_causal_mask
+from mlx_lm.layers.attention import create_causal_mask
 
 from _dsv4_torch_reference import (
     IMAGE,

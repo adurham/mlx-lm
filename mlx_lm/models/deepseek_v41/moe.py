@@ -34,7 +34,7 @@ from . import donation_probe as _donation
 from . import moe_combine as _combine
 from . import subprof as _sp
 import mlx.nn as nn
-from mlx_lm.models.switch_layers import SwitchGLU
+from mlx_lm.layers.moe import SwitchGLU
 
 from .config import ModelArgs
 from ...profiler import span

@@ -12,7 +12,9 @@ from mlx.nn.layers.distributed import shard_inplace, shard_linear, sum_gradients
 from mlx.utils import tree_flatten
 
 from ..profiler import finalize, span
-from .base import BaseModelArgs, create_attention_mask, scaled_dot_product_attention
+from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
+
+from .base import BaseModelArgs
 
 # CPU build-time probe (env-gated MLX_BUILD_PROBE=1). Accumulates per-section
 # CPU-wall time across all V4Block fast-path invocations. Reported by
@@ -904,10 +906,11 @@ from .cache import (
     PoolingCache,
     RotatingKVCache,
 )
+from mlx_lm.layers.attention import MultiLinear
+from mlx_lm.layers.distributed import PipelineMixin
+from mlx_lm.layers.moe import SwitchGLU
+
 from .hyper_connection import HyperConnection, HyperHead, hc_expand
-from .mla import MultiLinear
-from .pipeline import PipelineMixin
-from .switch_layers import SwitchGLU
 
 
 @dataclass
@@ -8098,6 +8101,8 @@ class DeepseekV4Model(PipelineMixin, nn.Module):
 
 
 class Model(nn.Module):
+    model_args = ModelArgs
+
     def __init__(self, config: ModelArgs):
         super().__init__()
         self.args = config

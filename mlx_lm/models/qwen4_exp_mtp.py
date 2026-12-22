@@ -96,6 +96,8 @@ class ModelArgs(Qwen4MoeModelArgs):
 class Qwen4ExpMTPDraftModel(nn.Module):
     """Standalone runtime for Qwen4's native hyper-connection MTP head."""
 
+    model_args = ModelArgs
+
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

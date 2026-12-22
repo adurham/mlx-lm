@@ -253,6 +253,8 @@ class Block(nn.Module):
 class Model(nn.Module):
     """embed -> expand to hc copies -> blocks -> collapse (last ffn_pre) -> logits."""
 
+    model_args = ModelArgs
+
     def __init__(self, args: ModelArgs, token_map=None):
         super().__init__()
         self.args = args

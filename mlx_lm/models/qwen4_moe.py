@@ -18,13 +18,13 @@ import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, sum_gradients
 from mlx.utils import tree_map
 
-from .activations import swiglu
-from .base import (
-    BaseModelArgs,
-    create_attention_mask,
-    gather_last_axis,
-    scaled_dot_product_attention,
-)
+from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
+from mlx_lm.layers.common import swiglu
+from mlx_lm.layers.distributed import gather_last_axis
+from mlx_lm.layers.moe import SwitchGLU
+from mlx_lm.layers.recurrent import gated_delta_update
+
+from .base import BaseModelArgs
 from .cache import (
     ArraysCache,
     BatchKVCache,
@@ -32,8 +32,6 @@ from .cache import (
     QuantizedKVCache,
     dynamic_roll,
 )
-from .gated_delta import gated_delta_update
-from .switch_layers import SwitchGLU
 
 
 def _row_invariant_quantized_projection(linear, x: mx.array) -> mx.array:
@@ -3162,6 +3160,8 @@ class Qwen4TextModel(nn.Module):
 
 
 class Model(nn.Module):
+    model_args = ModelArgs
+
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
