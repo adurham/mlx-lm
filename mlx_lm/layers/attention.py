@@ -96,13 +96,16 @@ def scaled_dot_product_attention(
         # Fused quantized-KV SDPA. The kernel reads packed K/V and
         # dequantizes in-register per tile, avoiding the ~540 MB/layer
         # dequant-write + SDPA-read round trip of the two-step path.
-        # MLX routes unsupported configs (bits ∉ {4,5,8}, head_dim ∉
-        # {64,128}, group_size != 64, or q_seq_len != 1) through an
-        # internal fallback that dequantizes and calls the standard
-        # SDPA primitive — so this entry is safe to call whenever the
-        # mask is compatible with the kernel's (None | "causal") +
-        # sinks interface.
-        if mask is None or (isinstance(mask, str) and mask == "causal"):
+        # MLX routes other shapes (head_dim ∉ {64,128} or q_seq_len != 1)
+        # through an internal fallback that dequantizes and calls the
+        # standard SDPA primitive, but it raises for any other bits or
+        # group size. Those, and masks outside the kernel's
+        # (None | "causal") + sinks interface, take the path below.
+        if (
+            cache.group_size == 64
+            and cache.bits in (4, 5, 8)
+            and (mask is None or (isinstance(mask, str) and mask == "causal"))
+        ):
             return mx.fast.scaled_dot_product_attention_quant(
                 queries,
                 *keys,
@@ -113,8 +116,7 @@ def scaled_dot_product_attention(
                 do_causal=mask == "causal",
                 sinks=sinks,
             )
-        # Array / window-size masks aren't accepted by the quant entry;
-        # keep the dequantize + fused-SDPA path for those callers.
+        # Dequantize, then the fused SDPA.
         dk = mx.dequantize(*keys, group_size=cache.group_size, bits=cache.bits)
         dv = mx.dequantize(*values, group_size=cache.group_size, bits=cache.bits)
         return mx.fast.scaled_dot_product_attention(
