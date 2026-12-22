@@ -778,6 +778,23 @@ class Qwen4LinearCache(ArraysCache):
         return all(c is None for c in self.cache)
 
 
+def _qwen4_cache_window_update(cache, index, source, width):
+    """Window update that works on any ArraysCache (a serving engine may hand us a plain copy)."""
+    lengths = getattr(cache, "lengths", None)
+    width = int(width)
+    length = source.shape[1] - width
+    if length < 0:
+        raise ValueError("Invalid causal cache window width.")
+    if lengths is None:
+        state = mx.contiguous(source[:, length : length + width])
+    else:
+        positions = mx.clip(lengths, 0, length)[:, None] + mx.arange(width)
+        positions = positions.reshape(*positions.shape, *([1] * (source.ndim - 2)))
+        state = mx.take_along_axis(source, positions, axis=1)
+    cache[index] = state
+    return state
+
+
 def _qwen3_5_left_padding_info(cache):
     left_padding = getattr(cache, "left_padding", None)
     if not (
@@ -1172,12 +1189,7 @@ class Qwen4GatedDeltaNet(nn.Module):
                 mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
         conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
         if cache is not None:
-            cache.update_window(
-                0,
-                conv_input,
-                self.conv_kernel_size - 1,
-                lengths=getattr(cache, "lengths", None),
-            )
+            _qwen4_cache_window_update(cache, 0, conv_input, self.conv_kernel_size - 1)
         if (
             S == 1
             and conv_input.shape[1] == self.conv_kernel_size
@@ -1955,12 +1967,7 @@ class Qwen4NGramEmbedding(nn.Module):
 
         token_history = mx.concatenate([previous_context, input_ids], axis=-1)
         if cache is not None:
-            cache.update_window(
-                3,
-                token_history,
-                self.context_len,
-                lengths=getattr(cache, "lengths", None),
-            )
+            _qwen4_cache_window_update(cache, 3, token_history, self.context_len)
 
         shifted_tokens = [
             self._shift_right_ignore_eos(token_history, shift)
@@ -2035,12 +2042,7 @@ class Qwen4PLELayer(nn.Module):
             )
         conv_input = mx.concatenate([state, x], axis=1)
         if cache is not None:
-            cache.update_window(
-                2,
-                conv_input,
-                self.short_conv_state_len,
-                lengths=getattr(cache, "lengths", None),
-            )
+            _qwen4_cache_window_update(cache, 2, conv_input, self.short_conv_state_len)
         return nn.silu(self.conv1d(conv_input))
 
     def __call__(
