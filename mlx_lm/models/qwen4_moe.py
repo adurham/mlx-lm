@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from enum import Enum
@@ -33,7 +34,18 @@ from .cache import (
     dynamic_roll,
 )
 from .gated_delta import gated_delta_update
+from .quantized_verifier import pad_token_mask as _target_verify_pad_token_mask
+from .quantized_verifier import supports_optimized_affine_head
+from .speculative_cache import commit_speculative_round, start_speculative_cache
 from .switch_layers import SwitchGLU
+from .verify_ops import (
+    _can_target_verify_quantized_head,
+    _target_verify_embedding_as_linear,
+    _target_verify_linear,
+    _target_verify_linears,
+    _target_verify_quantized_argmax,
+    _target_verify_quantized_linear,
+)
 
 
 def _row_invariant_quantized_projection(linear, x: mx.array) -> mx.array:
@@ -751,20 +763,6 @@ class Qwen4LinearCache(ArraysCache):
     def __init__(self, size: int = 2, left_padding=None):
         super().__init__(size, left_padding)
 
-    def update_window(self, index, source, width, *, lengths=None):
-        width = int(width)
-        length = source.shape[1] - width
-        if width < 0 or length < 0:
-            raise ValueError("Invalid causal cache window width.")
-        if lengths is None:
-            state = mx.contiguous(source[:, length : length + width])
-        else:
-            positions = mx.clip(lengths, 0, length)[:, None] + mx.arange(width)
-            positions = positions.reshape(*positions.shape, *([1] * (source.ndim - 2)))
-            state = mx.take_along_axis(source, positions, axis=1)
-        self.cache[index] = state
-        return state
-
     def extract(self, idx):
         cache = type(self)(len(self.cache))
         cache.cache = [None if c is None else c[idx : idx + 1] for c in self.cache]
@@ -785,6 +783,9 @@ def _qwen4_cache_window_update(cache, index, source, width):
     length = source.shape[1] - width
     if length < 0:
         raise ValueError("Invalid causal cache window width.")
+    updater = getattr(cache, "update_window", None)
+    if callable(updater):
+        return updater(index, source, width, lengths=lengths)
     if lengths is None:
         state = mx.contiguous(source[:, length : length + width])
     else:
@@ -3125,6 +3126,74 @@ class Qwen4TextModel(nn.Module):
                 out = gather_last_axis(out, self.sharding_group)
         return out
 
+    # -- speculative verification hooks (ported from mlx_vlm qwen4_exp) ----
+
+    def _mtp_logits_hidden(self, hidden: mx.array) -> mx.array:
+        hc_width = self.args.hc_count * self.args.hidden_size
+        if hidden.shape[-1] == hc_width:
+            return _QWEN4_BATCH_INVARIANT_FORWARD._hyper_connection(
+                self.model.hyper_connection_mixer, hidden
+            )
+        return hidden
+
+    def speculative_logits_from_hidden(self, hidden: mx.array) -> mx.array:
+        hidden = self._mtp_logits_hidden(hidden)
+        if self.args.tie_word_embeddings:
+            return self.model.embed_tokens.as_linear(hidden)
+        out = _QWEN4_BATCH_INVARIANT_FORWARD.quantized_linear(self.lm_head, hidden)
+        if out is not None:
+            return out
+        return self.lm_head(hidden)
+
+    def speculative_argmax_from_hidden(self, hidden: mx.array):
+        hidden = self._mtp_logits_hidden(hidden)
+        if not self.args.tie_word_embeddings:
+            out = _QWEN4_BATCH_INVARIANT_FORWARD.quantized_argmax(self.lm_head, hidden)
+            if out is not None:
+                return out
+        logits = (
+            self.model.embed_tokens.as_linear(hidden)
+            if self.args.tie_word_embeddings
+            else self.lm_head(hidden)
+        )
+        return mx.argmax(logits, axis=-1)
+
+    def speculative_draft_hidden(self, hidden: mx.array) -> mx.array:
+        expected = self.args.hc_count * self.args.hidden_size
+        if hidden.ndim != 3 or hidden.shape[-1] != expected:
+            raise ValueError(
+                "Qwen4 MTP expects target hidden shape "
+                "[batch, tokens, hc_count * hidden_size]."
+            )
+        return hidden
+
+    def _speculative_verify(self, inputs: mx.array, cache, sampler=None):
+        batch, length = inputs.shape
+        mx.async_eval([entry.state for entry in cache])
+        transaction = start_speculative_cache(cache, inputs.shape[1])
+        try:
+            output = _QWEN4_BATCH_INVARIANT_FORWARD(
+                self,
+                inputs,
+                cache=cache,
+                position_ids=None,
+                skip_logits=sampler is None,
+            )
+            rollback_state = transaction
+            hidden = output.hidden_states[-1]
+            if sampler is None:
+                return hidden, {}, rollback_state
+            return hidden, {}, rollback_state, sampler(output.logits)
+        except BaseException:
+            transaction.abort()
+            raise
+
+    def speculative_verify_hidden(self, inputs: mx.array, cache):
+        return self._speculative_verify(inputs, cache)
+
+    def speculative_verify_logits(self, inputs: mx.array, cache, sampler):
+        return self._speculative_verify(inputs, cache, sampler)
+
     @property
     def layers(self):
         return self.model.layers
@@ -3406,3 +3475,683 @@ class Model(nn.Module):
     @property
     def cast_predicate(self):
         return self.language_model.cast_predicate
+
+
+# ---------------------------------------------------------------------------
+# Exact speculative verifier (ported from mlx_vlm v0.8.3+adurham.9:
+# models/qwen3_5/speculative_verifier.py + models/qwen4_exp/language.py)
+# ---------------------------------------------------------------------------
+
+
+@mx.compile
+def _qwen4_inject(branch, hyper_input, injection_weights):
+    injection = branch[..., None, :] * injection_weights[..., None]
+    return hyper_input + injection.reshape(*hyper_input.shape)
+
+
+@mx.compile
+def _qwen4_normalize_gated_delta_qk(q, k):
+    scale = q.shape[-1] ** -0.5
+    q = q * mx.rsqrt(mx.sum(mx.square(q), axis=-1, keepdims=True) + 1e-6)
+    k = k * mx.rsqrt(mx.sum(mx.square(k), axis=-1, keepdims=True) + 1e-6)
+    return q * scale, k
+
+
+def _kv_sequence_length(keys) -> int:
+    if isinstance(keys, mx.array) or hasattr(keys, "shape"):
+        return keys.shape[-2]
+    if type(keys) in (tuple, list):
+        return keys[0].shape[-2]
+    return keys.shape[-2]
+
+
+def _slice_kv_sequence(state, end: int):
+    if type(state) in (tuple, list):
+        return type(state)(x[:, :, :end, :] for x in state)
+    return state[:, :, :end, :]
+
+
+def _qwen3_5_lengths_info(cache):
+    lengths = getattr(cache, "lengths", None)
+    if not (isinstance(lengths, mx.array) and lengths.ndim > 0 and lengths.size > 0):
+        return None
+    return min(int(v) for v in lengths.tolist())
+
+
+def _qwen3_5_advance_lengths_info(cache, steps: int):
+    # Only used to skip mask construction in the fork; our mask helpers read
+    # lengths directly, so this is a no-op kept for parity of the verifier code.
+    del cache, steps
+
+
+def _set_qwen3_5_decode_left_padding(caches, layers, pads):
+    if caches is None:
+        return
+    for layer, cache_entry in zip(layers, caches):
+        if layer.is_linear or cache_entry is None:
+            continue
+        if pads is None:
+            if hasattr(cache_entry, "_qwen3_5_decode_left_padding"):
+                delattr(cache_entry, "_qwen3_5_decode_left_padding")
+        else:
+            cache_entry._qwen3_5_decode_left_padding = pads
+
+
+def _qwen3_5_ragged_decode_attention(queries, keys, values, pads, scale):
+    # The single-stream MTP path never left-pads; return None so the portable
+    # row-loop fallback below is used (ported verbatim from the fork).
+    return None
+
+
+def _qwen3_5_left_padded_attention(
+    queries: mx.array,
+    keys: mx.array,
+    values: mx.array,
+    *,
+    cache,
+    scale: float,
+    mask: Optional[mx.array],
+) -> Optional[mx.array]:
+    if hasattr(cache, "bits") or queries.ndim != 4 or keys.ndim != 4:
+        return None
+
+    pads = getattr(cache, "_qwen3_5_decode_left_padding", None)
+    if pads is None:
+        left_padding_info = _qwen3_5_left_padding_info(cache)
+        if left_padding_info is None or left_padding_info[1] <= 0:
+            return None
+        pads = list(left_padding_info[0])
+    if max(pads) <= 0:
+        return None
+
+    output = _qwen3_5_ragged_decode_attention(queries, keys, values, pads, scale)
+    if output is not None:
+        return output
+
+    row_outputs = {}
+    for pad in sorted(set(pads)):
+        rows = [i for i, row_pad in enumerate(pads) if row_pad == pad]
+        row_idx = mx.array(rows, dtype=mx.int32)
+        group_queries = mx.take(queries, row_idx, axis=0)
+        group_keys = mx.take(keys, row_idx, axis=0)[:, :, pad:, :]
+        group_values = mx.take(values, row_idx, axis=0)[:, :, pad:, :]
+
+        if group_queries.shape[2] > 1:
+            prefix_len = group_keys.shape[-2] - group_queries.shape[2]
+            group_output = mx.concatenate(
+                [
+                    scaled_dot_product_attention(
+                        group_queries[:, :, i : i + 1, :],
+                        group_keys[:, :, : prefix_len + i + 1, :],
+                        group_values[:, :, : prefix_len + i + 1, :],
+                        cache=None,
+                        scale=scale,
+                        mask=None,
+                    )
+                    for i in range(group_queries.shape[2])
+                ],
+                axis=2,
+            )
+        else:
+            group_output = scaled_dot_product_attention(
+                group_queries,
+                group_keys,
+                group_values,
+                cache=None,
+                scale=scale,
+                mask=None,
+            )
+
+        for j, row in enumerate(rows):
+            row_outputs[row] = group_output[j : j + 1]
+
+    return mx.concatenate([row_outputs[i] for i in range(queries.shape[0])], axis=0)
+
+
+class _Qwen4VerifyOutput:
+    __slots__ = ("logits", "hidden_states")
+
+    def __init__(self, logits, hidden_states):
+        self.logits = logits
+        self.hidden_states = hidden_states
+
+
+class Qwen3_5BatchInvariantForward:
+    """Run Qwen3.5/Qwen4 rows with singleton-equivalent reductions.
+
+    Ported from mlx_vlm.models.qwen3_5.speculative_verifier.
+    """
+
+    @staticmethod
+    def _helpers():
+        return sys.modules[__name__]
+
+    def _linear(self, linear, x: mx.array) -> mx.array:
+        return _target_verify_linear(linear, x)
+
+    def _linears(self, linears, x: mx.array):
+        return _target_verify_linears(linears, x)
+
+    def _embedding_as_linear(self, embedding, x: mx.array) -> mx.array:
+        return _target_verify_embedding_as_linear(embedding, x)
+
+    def quantized_linear(self, linear, x: mx.array) -> Optional[mx.array]:
+        return _target_verify_quantized_linear(linear, x)
+
+    def quantized_argmax(
+        self,
+        linear,
+        x: mx.array,
+        token_mask: Optional[mx.array] = None,
+    ) -> Optional[mx.array]:
+        return _target_verify_quantized_argmax(linear, x, token_mask=token_mask)
+
+    def can_quantized_head(self, linear) -> bool:
+        return _can_target_verify_quantized_head(linear)
+
+    def pad_token_mask(self, token_mask: mx.array, n_size: int) -> mx.array:
+        return _target_verify_pad_token_mask(token_mask, n_size)
+
+    def _attention(
+        self,
+        attention,
+        x,
+        mask,
+        cache,
+        position_ids,
+        position_embeddings=None,
+    ):
+        batch, length, _ = x.shape
+        q_proj_output, keys, values = self._linears(
+            (attention.q_proj, attention.k_proj, attention.v_proj), x
+        )
+        queries, keys, values, gate, mask = attention._prepare_projected_qkv(
+            q_proj_output,
+            keys,
+            values,
+            cache,
+            position_ids,
+            mask,
+        )
+
+        left_padded_decode = (
+            mask == "left_padded_decode" if isinstance(mask, str) else False
+        )
+        if left_padded_decode:
+            mask = None
+
+        output = None
+        if length > 1 or left_padded_decode:
+            output = _qwen3_5_left_padded_attention(
+                queries,
+                keys,
+                values,
+                cache=cache,
+                scale=attention.scale,
+                mask=mask,
+            )
+
+        if output is None and length == 2:
+            if isinstance(mask, str) and mask == "causal":
+                key_length = _kv_sequence_length(keys)
+                prefix_length = key_length - length
+                mask = (
+                    mx.arange(key_length)[None, None, None, :]
+                    < (prefix_length + mx.arange(length) + 1)[None, None, :, None]
+                )
+            output = scaled_dot_product_attention(
+                queries,
+                keys,
+                values,
+                cache=cache,
+                scale=attention.scale,
+                mask=mask,
+            )
+        elif output is None and length > 1:
+            prefix_length = _kv_sequence_length(keys) - length
+            output = mx.concatenate(
+                [
+                    scaled_dot_product_attention(
+                        queries[:, :, index : index + 1, :],
+                        _slice_kv_sequence(keys, prefix_length + index + 1),
+                        _slice_kv_sequence(values, prefix_length + index + 1),
+                        cache=cache,
+                        scale=attention.scale,
+                        mask=(
+                            mask[
+                                ...,
+                                index : index + 1,
+                                : prefix_length + index + 1,
+                            ]
+                            if isinstance(mask, mx.array) and mask.ndim >= 4
+                            else None
+                        ),
+                    )
+                    for index in range(length)
+                ],
+                axis=2,
+            )
+        elif output is None:
+            output = scaled_dot_product_attention(
+                queries,
+                keys,
+                values,
+                cache=cache,
+                scale=attention.scale,
+                mask=mask,
+            )
+
+        output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+        return self._linear(attention.o_proj, output * mx.sigmoid(gate))
+
+    def _switch_glu(self, switch_mlp, x, indices):
+        if x.ndim != 3 or not all(
+            hasattr(switch_mlp, name)
+            for name in ("up_proj", "gate_proj", "down_proj", "activation")
+        ):
+            return switch_mlp(x, indices)
+
+        batch, length, width = x.shape
+        top_k = indices.shape[-1]
+        flat_x = x.reshape(batch * length, width)
+        flat_indices = indices.reshape(batch * length, top_k)
+        flat_x = mx.expand_dims(flat_x, (-2, -3))
+
+        up = switch_mlp.up_proj(flat_x, flat_indices, sorted_indices=False)
+        gate = switch_mlp.gate_proj(flat_x, flat_indices, sorted_indices=False)
+        output = switch_mlp.down_proj(
+            switch_mlp.activation(up, gate),
+            flat_indices,
+            sorted_indices=False,
+        )
+        return output.squeeze(-2).reshape(batch, length, top_k, -1)
+
+    def _feed_forward(self, feed_forward, x):
+        if hasattr(feed_forward, "switch_mlp"):
+            gates = mx.softmax(
+                self._linear(feed_forward.gate, x),
+                axis=-1,
+                precise=True,
+            )
+            top_k = feed_forward.top_k
+            indices = mx.argpartition(gates, kth=-top_k, axis=-1)[..., -top_k:]
+            indices = mx.stop_gradient(indices)
+            scores = mx.take_along_axis(gates, indices, axis=-1)
+            if feed_forward.norm_topk_prob:
+                scores = scores / scores.sum(axis=-1, keepdims=True)
+
+            shared_output = self._feed_forward(feed_forward.shared_expert, x)
+            shared_output = (
+                mx.sigmoid(self._linear(feed_forward.shared_expert_gate, x))
+                * shared_output
+            )
+            output = self._switch_glu(feed_forward.switch_mlp, x, indices)
+            output = (output * scores[..., None]).sum(axis=-2)
+            return output + shared_output
+
+        if all(
+            hasattr(feed_forward, name)
+            for name in ("gate_proj", "up_proj", "down_proj")
+        ):
+            gate, up = self._linears((feed_forward.gate_proj, feed_forward.up_proj), x)
+            return self._linear(feed_forward.down_proj, swiglu(gate, up))
+
+        return feed_forward(x)
+
+    @staticmethod
+    def _normalize_gated_delta_qk(layer, q, k):
+        del layer
+        return _qwen4_normalize_gated_delta_qk(q, k)
+
+    def _gated_delta(self, layer, inputs, mask, cache):
+        helpers = self._helpers()
+        batch, length, _ = inputs.shape
+        mixed_qkv, z, b, a = self._linears(
+            (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a),
+            inputs,
+        )
+        z = z.reshape(batch, length, -1, layer.head_v_dim)
+
+        if cache is not None and cache[0] is not None:
+            conv_state = cache[0]
+            if conv_state.shape[0] != batch:
+                conv_state = mx.zeros(
+                    (batch, layer.conv_kernel_size - 1, layer.conv_dim),
+                    dtype=inputs.dtype,
+                )
+        else:
+            conv_state = mx.zeros(
+                (batch, layer.conv_kernel_size - 1, layer.conv_dim),
+                dtype=inputs.dtype,
+            )
+
+        if mask is not None:
+            if mask.shape[0] != batch:
+                mask = None
+            else:
+                mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
+        conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
+        if cache is not None:
+            cache.update_window(
+                0,
+                conv_input,
+                layer.conv_kernel_size - 1,
+                lengths=getattr(cache, "lengths", None),
+            )
+
+        conv_output = nn.silu(layer.conv1d(conv_input))
+        q, k, v = [
+            value.reshape(batch, length, heads, width)
+            for value, heads, width in zip(
+                mx.split(conv_output, [layer.key_dim, 2 * layer.key_dim], -1),
+                [layer.num_k_heads, layer.num_k_heads, layer.num_v_heads],
+                [layer.head_k_dim, layer.head_k_dim, layer.head_v_dim],
+            )
+        ]
+
+        q, k = self._normalize_gated_delta_qk(layer, q, k)
+
+        output, _ = gated_delta_update(
+            q,
+            k,
+            v,
+            a,
+            b,
+            layer.A_log,
+            layer.dt_bias,
+            mask=mask,
+            use_kernel=not layer.training,
+            cache=cache,
+        )
+
+        if cache is not None:
+            if hasattr(cache, "advance"):
+                cache.advance(length)
+                helpers._qwen3_5_advance_lengths_info(cache, length)
+
+        output = layer.norm(output, z)
+        return self._linear(layer.out_proj, output.reshape(batch, length, -1))
+
+
+class Qwen4BatchInvariantForward(Qwen3_5BatchInvariantForward):
+    """Qwen4 forward path with batch-invariant dense reductions.
+
+    Ported from mlx_vlm.models.qwen4_exp.language.Qwen4ExpBatchInvariantForward.
+    """
+
+    @staticmethod
+    def can_quantized_head(linear):
+        return supports_optimized_affine_head(linear)
+
+    @staticmethod
+    def _normalize_gated_delta_qk(layer, q, k):
+        del layer
+        return _qwen4_normalize_gated_delta_qk(q, k)
+
+    def _hyper_connection(self, module, hidden_states):
+        activate, mix_streams, injection_gate = _qwen4_hyper_pointwise(
+            module.hc_count, module.hidden_size
+        )
+        normed = module.hc_norm(hidden_states)
+        mix = activate(self._linear(module.input_mix_weight_down, normed))
+        mixed = mix_streams(self._linear(module.input_mix_weight_up, mix), normed)
+        if not hasattr(module, "block_inject_weight"):
+            return mixed
+        injection = injection_gate(self._linear(module.block_inject_weight, normed))
+        return mixed, hidden_states, injection
+
+    @staticmethod
+    def _inject(branch, hyper_input, injection_weights):
+        return _qwen4_inject(branch, hyper_input, injection_weights)
+
+    def _ple(self, module, hidden_states, input_ids, cache, mask):
+        embeddings = module.ple_embedding(input_ids, cache)
+        keys = module.norm_key(self._linear(module.key_proj, embeddings)).reshape(
+            *hidden_states.shape[:-1], module.hc_count, module.hidden_size
+        )
+        values = self._linear(module.value_proj, embeddings)
+        queries = module.norm_query(hidden_states).reshape(
+            *hidden_states.shape[:-1], module.hc_count, module.hidden_size
+        )
+        gate = mx.sum(keys * queries, axis=-1, keepdims=True) / math.sqrt(
+            module.hidden_size
+        )
+        gate = mx.sign(gate) * mx.sqrt(mx.maximum(mx.abs(gate), 1e-6))
+        gated_values = (mx.sigmoid(gate) * values[..., None, :]).reshape(
+            *hidden_states.shape
+        )
+        normed = module.norm_conv(gated_values)
+        if mask is not None and isinstance(mask, mx.array) and mask.ndim == 2:
+            gated_values = mx.where(mask[..., None], gated_values, 0)
+            normed = mx.where(mask[..., None], normed, 0)
+
+        return gated_values + module._short_conv(normed, cache)
+
+    def _qsa_attention(self, attention, hidden_states, cache, position_ids, mask):
+        padding_info = _qwen3_5_left_padding_info(cache)
+        standard_causal = padding_info is None or padding_info[1] == 0
+        past_index_len = getattr(cache, "index_offset", getattr(cache, "offset", 0))
+        sparse_start = (
+            attention.indexer.block_topk + 1
+        ) * attention.indexer.compress_ratio
+        sparse_active = (
+            not isinstance(past_index_len, mx.array)
+            and int(past_index_len) + 1 >= sparse_start
+        )
+        crosses_sparse_start = (
+            not isinstance(past_index_len, mx.array)
+            and int(past_index_len) + 1
+            < sparse_start
+            <= int(past_index_len) + hidden_states.shape[1]
+        )
+        step = 1 if crosses_sparse_start else 2
+        if (
+            hidden_states.shape[1] > step
+            and standard_causal
+            and (sparse_active or crosses_sparse_start)
+        ):
+            return mx.concatenate(
+                [
+                    self._qsa_attention(
+                        attention,
+                        hidden_states[:, index : index + step],
+                        cache,
+                        (
+                            None
+                            if position_ids is None
+                            else position_ids[..., index : index + step]
+                        ),
+                        None,
+                    )
+                    for index in range(0, hidden_states.shape[1], step)
+                ],
+                axis=1,
+            )
+        projected = self._linear(attention.indexer.index_qk_proj, hidden_states)
+        if hidden_states.shape[1] > 2 or (
+            isinstance(mask, str) and mask == "left_padded_decode"
+        ):
+            qsa_mask = attention.indexer.from_projected(projected, cache, position_ids)
+            if qsa_mask is not None:
+                if mask is None or (isinstance(mask, str) and mask == "causal"):
+                    mask = qsa_mask
+                elif isinstance(mask, mx.array):
+                    if mask.dtype == mx.bool_:
+                        mask = mask & qsa_mask
+                    else:
+                        sparse_bias = mx.where(qsa_mask, 0.0, -mx.inf).astype(
+                            mask.dtype
+                        )
+                        mask = mask + sparse_bias
+            return self._attention(
+                attention,
+                hidden_states,
+                mask,
+                cache,
+                position_ids,
+                None,
+            )
+
+        selection = attention.indexer.select_from_projected(
+            projected, cache, position_ids
+        )
+        if (
+            selection is None
+            or selection.key_len // attention.indexer.compress_ratio
+            <= attention.indexer.block_topk
+        ):
+            return self._attention(
+                attention,
+                hidden_states,
+                mask,
+                cache,
+                position_ids,
+                None,
+            )
+
+        standard_causal = selection.zero_padding
+        sparse_candidate = standard_causal
+        qsa_mask = None if sparse_candidate else attention.indexer.build_mask(selection)
+        if qsa_mask is not None:
+            if standard_causal:
+                mask = qsa_mask
+            elif isinstance(mask, mx.array):
+                if mask.dtype == mx.bool_:
+                    mask = mask & qsa_mask
+                else:
+                    sparse_bias = mx.where(qsa_mask, 0.0, -mx.inf).astype(mask.dtype)
+                    mask = mask + sparse_bias
+
+        batch, length, _ = hidden_states.shape
+        q_proj, keys, values = self._linears(
+            (attention.q_proj, attention.k_proj, attention.v_proj), hidden_states
+        )
+        queries, keys, values, gate, mask = attention._prepare_projected_qkv(
+            q_proj,
+            keys,
+            values,
+            cache,
+            position_ids,
+            None if sparse_candidate else mask,
+        )
+        output = dispatch_qsa_attention(
+            queries,
+            keys,
+            values,
+            selection.selected_blocks,
+            selection.query_ends,
+            cache=cache,
+            scale=attention.scale,
+            block_size=attention.indexer.compress_ratio,
+            causal=standard_causal,
+            mask=mask,
+            mask_factory=lambda: attention.indexer.build_mask(selection),
+            allow_sparse_decode=True,
+        )
+        output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+        return self._linear(attention.o_proj, output * mx.sigmoid(gate))
+
+    def _layer(
+        self,
+        layer,
+        hidden,
+        input_ids,
+        mask,
+        cache,
+        position_ids,
+    ):
+        if "ple" in layer:
+            hidden = hidden + self._ple(
+                layer.ple,
+                hidden,
+                input_ids,
+                cache,
+                mask,
+            )
+
+        mixed, hyper_input, injection = self._hyper_connection(
+            layer.attn_hyper_connection, hidden
+        )
+        if layer.is_linear:
+            branch = self._gated_delta(layer.linear_attn, mixed, mask, cache)
+        else:
+            branch = self._qsa_attention(
+                layer.self_attn,
+                mixed,
+                cache,
+                position_ids,
+                mask,
+            )
+        hidden = self._inject(branch, hyper_input, injection)
+
+        mixed, hyper_input, injection = self._hyper_connection(
+            layer.mlp_hyper_connection, hidden
+        )
+        branch = self._feed_forward(layer.mlp, mixed)
+        return self._inject(branch, hyper_input, injection)
+
+    def _model(
+        self,
+        model,
+        inputs,
+        cache,
+        inputs_embeds,
+        position_ids,
+    ):
+        hidden = model.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
+        hidden = mx.tile(hidden, (1, 1, model.args.hc_count))
+        if cache is None:
+            cache = [None] * len(model.layers)
+        fa_mask = _create_qwen4_exp_attention_mask(hidden, cache[model.fa_idx])
+        ssm_mask = _create_qwen3_5_ssm_mask(hidden, cache[model.ssm_idx])
+        decode_left_padding = (
+            getattr(cache[model.fa_idx], "_qwen3_5_decode_left_padding", None)
+            if isinstance(fa_mask, str) and fa_mask == "left_padded_decode"
+            else None
+        )
+        _set_qwen3_5_decode_left_padding(cache, model.layers, decode_left_padding)
+        for layer, layer_cache in zip(model.layers, cache):
+            layer_mask = ssm_mask if layer.is_linear else fa_mask
+            hidden = self._layer(
+                layer,
+                hidden,
+                inputs,
+                layer_mask,
+                layer_cache,
+                position_ids,
+            )
+            mx.async_eval(hidden)
+        return hidden
+
+    def __call__(
+        self,
+        language_model,
+        inputs,
+        *,
+        cache=None,
+        inputs_embeds=None,
+        position_ids=None,
+        skip_logits=False,
+    ):
+        hidden = self._model(
+            language_model.model,
+            inputs,
+            cache,
+            inputs_embeds,
+            position_ids,
+        )
+        logits_hidden = self._hyper_connection(
+            language_model.model.hyper_connection_mixer, hidden
+        )
+        if skip_logits:
+            logits = None
+        elif language_model.args.tie_word_embeddings:
+            logits = self._embedding_as_linear(
+                language_model.model.embed_tokens, logits_hidden
+            )
+        else:
+            logits = self._linear(language_model.lm_head, logits_hidden)
+        return _Qwen4VerifyOutput(logits=logits, hidden_states=[hidden])
+
+
+_QWEN4_BATCH_INVARIANT_FORWARD = Qwen4BatchInvariantForward()

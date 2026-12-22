@@ -921,11 +921,30 @@ class RotatingKVCache(_BaseCache):
         return self.keys.nbytes + self.values.nbytes
 
 
+def _speculative_lengths(lengths, batch_size: int, total: int) -> List[int]:
+    if isinstance(lengths, int):
+        values = [int(lengths)] * batch_size
+    elif isinstance(lengths, mx.array):
+        values = [int(value) for value in lengths.reshape(-1).tolist()]
+    else:
+        values = [int(value) for value in lengths]
+    if len(values) != batch_size:
+        raise ValueError(
+            f"Speculative cache has batch {batch_size}, got "
+            f"{len(values)} commit lengths."
+        )
+    if any(value < 0 or value > total for value in values):
+        raise ValueError(f"Speculative commit lengths must be between 0 and {total}.")
+    return values
+
+
 class ArraysCache(_BaseCache):
     def __init__(self, size, left_padding: Optional[List[int]] = None):
         self.cache = [None] * size
         self.left_padding = mx.array(left_padding) if left_padding else None
         self.lengths = None
+        self._speculation = None
+        self._speculation_generation = 0
 
     @property
     def batch_size(self):
@@ -944,6 +963,249 @@ class ArraysCache(_BaseCache):
 
     def __getitem__(self, idx):
         return self.cache[idx]
+
+    @property
+    def is_speculating(self):
+        """Whether this cache is recording a bounded speculative timeline."""
+        return getattr(self, "_speculation", None) is not None
+
+    @property
+    def history_capacity(self):
+        """Maximum post-token states retained per slot in the current window."""
+        speculation = getattr(self, "_speculation", None)
+        return 0 if speculation is None else speculation["length"]
+
+    def _recorded_length(self, index):
+        speculation = getattr(self, "_speculation", None)
+        if speculation is None:
+            return 0
+        record = speculation["records"].get(index)
+        if record is None:
+            return 0
+        if record[0] == "window":
+            return record[1].shape[1] - record[2]
+        return 1 if record[1] is None else record[1].shape[1] + 1
+
+    def update_recurrent(self, index, length, update):
+        """Run a state transition and retain only the requested temporal history."""
+        if length < 1:
+            raise ValueError("Recurrent updates must contain at least one token.")
+        speculation = getattr(self, "_speculation", None)
+        if speculation is not None and self.history_capacity:
+            if self._recorded_length(index) + length > self.history_capacity:
+                raise ValueError("Recurrent update exceeds the cache history capacity.")
+            state_steps = length - 1 if length > 1 else None
+        else:
+            state_steps = None
+        result = update(self.cache[index], state_steps)
+        output, state = result[:2]
+        if speculation is not None and self.history_capacity:
+            intermediate = result[2] if len(result) > 2 else None
+            if (0 if intermediate is None else intermediate.shape[1]) != length - 1:
+                raise ValueError(
+                    "Recurrent update did not return the requested history."
+                )
+            self.record_speculative_states(index, intermediate, state)
+        self.cache[index] = state
+        return output, state
+
+    def update_window(self, index, source, width, *, lengths=None):
+        """Store the trailing causal window and retain its temporal views."""
+        width = int(width)
+        length = source.shape[1] - width
+        if width < 0 or length < 0:
+            raise ValueError("Invalid causal cache window width.")
+        if getattr(self, "_speculation", None) is not None and self.history_capacity:
+            self.record_speculative_window(index, source, width)
+        if lengths is None:
+            state = mx.contiguous(source[:, length : length + width])
+        else:
+            positions = mx.clip(lengths, 0, length)[:, None] + mx.arange(width)
+            positions = positions.reshape(*positions.shape, *([1] * (source.ndim - 2)))
+            state = mx.take_along_axis(source, positions, axis=1)
+        self.cache[index] = state
+        return state
+
+    def start_speculation(self, length: int) -> int:
+        """Start recording state transitions for a speculative block."""
+        length = int(length)
+        if length < 1:
+            raise ValueError("Speculative cache length must be positive.")
+        self._speculation_generation = getattr(self, "_speculation_generation", 0) + 1
+        self._speculation = {
+            "generation": self._speculation_generation,
+            "length": length,
+            "initial_state": list(self.cache),
+            "initial_metadata": (self.left_padding, self.lengths),
+            "records": {},
+        }
+        return self._speculation_generation
+
+    def record_speculative_states(
+        self,
+        index: int,
+        intermediate_states: Optional[mx.array],
+        final_state: mx.array,
+    ) -> None:
+        """Record post-token recurrent states for one cache slot."""
+        speculation = getattr(self, "_speculation", None)
+        if speculation is None:
+            return
+        index = int(index)
+        length = 1 if intermediate_states is None else intermediate_states.shape[1] + 1
+        previous = speculation["records"].get(index)
+        if self._recorded_length(index) + length > self.history_capacity:
+            raise ValueError("Recurrent update exceeds the cache history capacity.")
+        if previous is not None:
+            if previous[0] != "states":
+                raise ValueError("A cache slot cannot change its temporal state kind.")
+            parts = [previous[1], previous[2][:, None], intermediate_states]
+            intermediate_states = mx.concatenate(
+                [part for part in parts if part is not None], axis=1
+            )
+        speculation["records"][index] = (
+            "states",
+            intermediate_states,
+            final_state,
+        )
+
+    def record_speculative_window(
+        self,
+        index: int,
+        source: mx.array,
+        width: int,
+    ) -> None:
+        """Record fixed-width temporal states as views into ``source``."""
+        speculation = getattr(self, "_speculation", None)
+        if speculation is None:
+            return
+        width = int(width)
+        if width < 0:
+            raise ValueError("Speculative cache window width cannot be negative.")
+        index = int(index)
+        length = source.shape[1] - width
+        if length < 0 or self._recorded_length(index) + length > self.history_capacity:
+            raise ValueError("Window update exceeds the cache history capacity.")
+        previous = speculation["records"].get(index)
+        if previous is not None:
+            if previous[0] != "window" or previous[2] != width:
+                raise ValueError("A cache slot cannot change its temporal window.")
+            source = mx.concatenate([previous[1], source[:, width:]], axis=1)
+        speculation["records"][index] = ("window", source, width)
+
+    @staticmethod
+    def _select_speculative_states(record, initial, lengths, total):
+        _, intermediate, final = record
+        if len(set(lengths)) == 1:
+            keep = lengths[0]
+            if keep == 0:
+                return initial
+            if keep == total:
+                return final
+            return intermediate[:, keep - 1]
+
+        from .speculative_cache_kernels import select_temporal_states
+
+        selected = select_temporal_states(intermediate, final, initial, lengths, total)
+        if selected is not None:
+            return selected
+
+        keep = mx.array(lengths, dtype=mx.int32)
+        batch = len(lengths)
+        if intermediate is None:
+            selected = final
+        else:
+            indices = mx.clip(keep - 1, 0, intermediate.shape[1] - 1)
+            indices = indices.reshape(batch, 1, *([1] * (intermediate.ndim - 2)))
+            selected = mx.take_along_axis(intermediate, indices, axis=1).squeeze(1)
+            final_rows = (keep == total).reshape(batch, *([1] * (final.ndim - 1)))
+            selected = mx.where(final_rows, final, selected)
+
+        if any(length == 0 for length in lengths):
+            if initial is None:
+                initial = mx.zeros_like(final)
+            initial_rows = (keep == 0).reshape(batch, *([1] * (final.ndim - 1)))
+            selected = mx.where(initial_rows, initial, selected)
+        return selected
+
+    @staticmethod
+    def _select_speculative_window(record, lengths):
+        _, source, width = record
+        if len(set(lengths)) == 1:
+            keep = lengths[0]
+            return mx.contiguous(source[:, keep : keep + width])
+        positions = mx.array(lengths, dtype=mx.int32)[:, None] + mx.arange(width)
+        positions = positions.reshape(*positions.shape, *([1] * (source.ndim - 2)))
+        return mx.take_along_axis(source, positions, axis=1)
+
+    def _restore_speculative_metadata(self, lengths, initial_metadata):
+        left_padding, valid_lengths = initial_metadata
+        if len(set(lengths)) == 1:
+            keep = lengths[0]
+        else:
+            keep = mx.array(lengths, dtype=mx.int32)
+        self.left_padding = (
+            None if left_padding is None else left_padding - keep
+        )
+        self.lengths = None if valid_lengths is None else valid_lengths - keep
+
+    def validate_speculation(self, lengths, generation: Optional[int] = None):
+        speculation = getattr(self, "_speculation", None)
+        if speculation is None:
+            raise RuntimeError("No speculative cache transaction is active.")
+        if generation is not None and generation != speculation["generation"]:
+            raise RuntimeError("Attempted to commit a stale cache transaction.")
+
+        total = speculation["length"]
+        lengths = _speculative_lengths(lengths, self.batch_size, total)
+        records = speculation["records"]
+        initial_state = speculation["initial_state"]
+        missing = [
+            index
+            for index, (initial, current) in enumerate(zip(initial_state, self.cache))
+            if initial is not current and index not in records
+        ]
+        if missing:
+            raise RuntimeError(
+                "Speculative cache state changed without temporal records for "
+                f"slots {missing}."
+            )
+        if any(self._recorded_length(index) != total for index in records):
+            raise RuntimeError("Temporal cache history does not cover the full window.")
+        return speculation, lengths
+
+    def commit_speculation(self, lengths, generation: Optional[int] = None) -> None:
+        """Keep a per-row prefix of the active speculative block."""
+        speculation, lengths = self.validate_speculation(lengths, generation)
+        total = speculation["length"]
+
+        initial_state = speculation["initial_state"]
+        for index, record in speculation["records"].items():
+            if record[0] == "states":
+                self.cache[index] = self._select_speculative_states(
+                    record,
+                    initial_state[index],
+                    lengths,
+                    total,
+                )
+            else:
+                self.cache[index] = self._select_speculative_window(record, lengths)
+        self._restore_speculative_metadata(
+            lengths,
+            speculation["initial_metadata"],
+        )
+        self._speculation = None
+
+    def abort_speculation(self, generation: Optional[int] = None) -> None:
+        """Restore the state that preceded the active speculative block."""
+        speculation = getattr(self, "_speculation", None)
+        if speculation is None:
+            return
+        if generation is not None and generation != speculation["generation"]:
+            raise RuntimeError("Attempted to abort a stale cache transaction.")
+        self.cache = speculation["initial_state"]
+        self.left_padding, self.lengths = speculation["initial_metadata"]
+        self._speculation = None
 
     @property
     def state(self):

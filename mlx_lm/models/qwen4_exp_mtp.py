@@ -38,6 +38,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 from .cache import KVCache
+from .mtp_base import AutoregressiveMTPDraftModel
 from .qwen4_moe import (
     BatchQSAKVCache,
     ModelArgs as Qwen4MoeModelArgs,
@@ -50,6 +51,7 @@ from .qwen4_moe import (
     _split_expert_projection,
     _stack_expert_projection,
 )
+from .speculative_cache import commit_speculative_round, start_speculative_cache
 
 MTP_PREFIXES = ("language_model.mtp.", "model.mtp.", "mtp.")
 MTP_EXPERT_PROJECTIONS = {
@@ -93,11 +95,22 @@ class ModelArgs(Qwen4MoeModelArgs):
         return super().from_dict(params)
 
 
-class Qwen4ExpMTPDraftModel(nn.Module):
-    """Standalone runtime for Qwen4's native hyper-connection MTP head."""
+class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
+    """Standalone runtime for Qwen4's native hyper-connection MTP head.
+
+    Ported from mlx_vlm.speculative.drafters.qwen4_exp_mtp.Qwen4ExpMTPDraftModel
+    and its AutoregressiveMTPDraftModel base.  Exo's prefill hooks
+    (``reset_cache``/``predict``) and the temp/probs ``draft_tokens`` helper used
+    by the non-greedy exo path are kept alongside the fork API.
+    """
+
+    # Reuse the released next-token head autoregressively with the shared
+    # adaptive policy, using three drafts as the runtime ceiling.
+    default_runtime_block_size = 4
+    prefer_requested_block_size = False
 
     def __init__(self, args: ModelArgs):
-        super().__init__()
+        super().__init__(args)
         self.args = args
         hidden_size = args.hidden_size
         hc_hidden_size = args.hc_count * hidden_size
@@ -123,18 +136,7 @@ class Qwen4ExpMTPDraftModel(nn.Module):
         self.hyper_connection_mixer = Qwen4GatedResidual(
             layer_config, use_combine=False
         )
-
-        # Bound target handles (set by bind/reset).
-        self._input_embed = None
-        self._lm_head_fn = None
-        self._cache: List[QSAKVCache] = []
-        self._seed_token: Optional[mx.array] = None
-        self._seed_hidden: Optional[mx.array] = None
-        self._seed_prob: Optional[mx.array] = None
-        self._next_position = 0
-        self._round_appended = 0
-        self.accept_lens: List[int] = []
-        self.draft_lens: List[int] = []
+        self._seed_prob = None
 
     # ------------------------------------------------------------------
     # Loading / compatibility helpers
@@ -203,48 +205,13 @@ class Qwen4ExpMTPDraftModel(nn.Module):
     # Target binding / state
     # ------------------------------------------------------------------
 
-    def bind(self, target_model):
-        inner = None
-        if hasattr(target_model, "embed_tokens"):
-            inner = target_model
-        elif hasattr(target_model, "model") and hasattr(
-            target_model.model, "embed_tokens"
-        ):
-            inner = target_model.model
-        elif (
-            hasattr(target_model, "language_model")
-            and hasattr(target_model.language_model, "model")
-            and hasattr(target_model.language_model.model, "embed_tokens")
-        ):
-            inner = target_model.language_model.model
-        if inner is None:
-            raise AttributeError(
-                f"Cannot find embed_tokens in {type(target_model).__name__}"
-            )
-
-        self._input_embed = inner.embed_tokens
-        lm = getattr(target_model, "language_model", target_model)
-        self._lm_head_fn = (
-            getattr(target_model, "lm_head", None)
-            or getattr(lm, "lm_head", None)
-            or self._input_embed.as_linear
-        )
-        return self
-
     def make_cache(self) -> List[QSAKVCache]:
         return [QSAKVCache() for _ in self.layers]
 
     def reset(self, target_model):
-        self.bind(target_model)
-        self.accept_lens = []
-        self.draft_lens = []
-        self._cache = self.make_cache()
-        self._seed_token = None
-        self._seed_hidden = None
+        cache = super().reset(target_model)
         self._seed_prob = None
-        self._next_position = 0
-        self._round_appended = 0
-        return self._cache
+        return cache
 
     def reset_cache(self) -> None:
         """Reset drafter state without rebinding the target (exo prefill hook)."""
@@ -262,12 +229,8 @@ class Qwen4ExpMTPDraftModel(nn.Module):
                 "drafter can use the target embeddings and LM head."
             )
 
-    def _position_ids(self, length: int = 1) -> mx.array:
-        pos = mx.arange(length, dtype=mx.int32)
-        return (pos + self._next_position)[None, :]
-
     # ------------------------------------------------------------------
-    # Forward
+    # Forward (fork model layout)
     # ------------------------------------------------------------------
 
     def _target_hidden(self, hidden: mx.array) -> mx.array:
@@ -316,31 +279,13 @@ class Qwen4ExpMTPDraftModel(nn.Module):
             )
         return self.hyper_connection_mixer(hidden), hidden
 
-    def _forward_tokens(
-        self,
-        tokens: mx.array,
-        hidden: mx.array,
-        token_dtype: mx.Dtype = mx.int32,
-    ) -> Tuple[mx.array, mx.array]:
-        self._require_bound()
-        token_embed = self._input_embed(tokens.astype(token_dtype))
-        logits_hidden, pre_hc_hidden = self._forward_hidden(
-            token_embed,
-            hidden[:, : tokens.shape[1], ...],
-            tokens,
-            self._cache,
-        )
-        self._next_position += int(tokens.shape[1])
-        return logits_hidden, pre_hc_hidden
-
     # ------------------------------------------------------------------
-    # Sampling helpers
+    # Sampling helpers (temp-based compatibility API)
     # ------------------------------------------------------------------
 
     def _sample_from_logits(
         self, logits: mx.array, temp: float
     ) -> Tuple[mx.array, Optional[mx.array]]:
-        """Return a token array shaped [B] (or [B, 1] caller reshapes) and q."""
         logits = logits[:, -1, :] if logits.ndim == 3 else logits
         if temp <= 0:
             token = mx.argmax(logits, axis=-1)
@@ -349,50 +294,37 @@ class Qwen4ExpMTPDraftModel(nn.Module):
         token = mx.random.categorical(logits.astype(mx.float32) / temp)
         return token, q
 
-    def _set_seed_from_hidden(
-        self, logits_hidden: mx.array, temp: float
-    ) -> None:
-        logits = self._lm_head_fn(logits_hidden)
+    def _temp_sampler(self, temp: float):
+        if temp <= 0:
+            return None
+        return lambda logits: mx.random.categorical(
+            (logits[:, -1, :] if logits.ndim == 3 else logits).astype(mx.float32)
+            / temp
+        )
+
+    def _set_seed_from_hidden_compat(self, logits_hidden: mx.array, temp: float) -> None:
+        logits = self._lm_head_fn(logits_hidden[:, -1:, :])
         token, q = self._sample_from_logits(logits, temp)
         self._seed_token = token.reshape(-1, 1)
         self._seed_prob = q
-
-    # ------------------------------------------------------------------
-    # Drafting
-    # ------------------------------------------------------------------
 
     def prefill_from_target_hidden(
         self,
         input_ids: mx.array,
         hidden: mx.array,
         bonus_token,
-        temp: float = 0.0,
+        sampler=None,
         token_dtype: mx.Dtype = mx.int32,
+        greedy: bool = True,
+        temp: Optional[float] = None,
     ) -> None:
-        """Pre-fill the draft cache from target hidden states (reference API).
-
-        ``input_ids`` and ``hidden`` cover the same prompt positions; the
-        drafter consumes ``[input_ids[1:], bonus_token]`` paired with
-        ``hidden`` and seeds the next draft from the last position.
-        """
-        if input_ids.shape[1] == 0:
-            return
-        if isinstance(bonus_token, int):
-            bonus = mx.array([[bonus_token]], dtype=token_dtype)
-        else:
-            bonus = bonus_token.reshape(1, 1).astype(token_dtype)
-
-        shifted = mx.concatenate(
-            [input_ids[:, 1:].astype(token_dtype), bonus], axis=1
+        if temp is not None:
+            greedy = temp <= 0
+            sampler = self._temp_sampler(temp)
+        super().prefill_from_target_hidden(
+            input_ids, hidden, bonus_token, sampler, token_dtype, greedy
         )
-        self._next_position = 0
-        logits_hidden, pre_hc_hidden = self._forward_tokens(
-            shifted,
-            hidden[:, : shifted.shape[1], ...],
-            token_dtype,
-        )
-        self._set_seed_from_hidden(logits_hidden[:, -1:, :], temp)
-        self._seed_hidden = pre_hc_hidden[:, -1:, ...]
+        self._seed_prob = None
 
     def predict(
         self,
@@ -400,42 +332,16 @@ class Qwen4ExpMTPDraftModel(nn.Module):
         tokens: mx.array,
         token_dtype: mx.Dtype = mx.int32,
     ) -> mx.array:
-        """Append ``(hidden_i, tokens_i)`` pairs to the draft cache.
-
-        Exo's Qwen4 prefill hook passes the prompt's pre-mixer hidden states
-        (minus the final position) together with the shifted prompt tokens;
-        this advances the drafter cache to prompt-length - 1 without seeding.
-        """
+        """Append ``(hidden_i, tokens_i)`` pairs to the draft cache."""
         tokens = mx.asarray(tokens).astype(token_dtype)
         if tokens.ndim == 1:
             tokens = tokens[None, :]
         logits_hidden, _ = self._forward_tokens(tokens, hidden, token_dtype)
         return logits_hidden
 
-    def draft_block(
-        self,
-        last_bonus,
-        hidden: mx.array,
-        cache=None,
-        block_size: int = DEFAULT_DRAFT_BLOCK_SIZE,
-        sampler=None,
-        token_dtype: mx.Dtype = mx.int32,
-        greedy: bool = True,
-    ) -> mx.array:
-        """Return ``block_size - 1`` draft tokens shaped [B, gamma]."""
-        del cache, sampler
-        gamma = int(block_size) - 1
-        draft_ids, _ = self.draft_tokens(
-            hidden,
-            last_bonus,
-            gamma,
-            temp=0.0 if greedy else 1.0,
-            token_dtype=token_dtype,
-            greedy=greedy,
-        )
-        if not draft_ids:
-            return mx.zeros((hidden.shape[0], 0), dtype=token_dtype)
-        return mx.concatenate([d.reshape(-1, 1) for d in draft_ids], axis=1)
+    # ------------------------------------------------------------------
+    # Drafting / accepting
+    # ------------------------------------------------------------------
 
     def draft_tokens(
         self,
@@ -446,14 +352,7 @@ class Qwen4ExpMTPDraftModel(nn.Module):
         token_dtype: mx.Dtype = mx.int32,
         greedy: Optional[bool] = None,
     ) -> Tuple[List[mx.array], List[Optional[mx.array]]]:
-        """Chain ``gamma`` draft tokens.
-
-        ``hidden`` is the target pre-mixer hidden state preceding
-        ``first_token_arr`` (shape [B, 1, hc_count * hidden_size]).  On the
-        first round (no seed yet) the pending token is consumed together with
-        that hidden; on later rounds the seed computed by
-        :meth:`accept_verified_tokens` is the first proposal.
-        """
+        """Chain ``gamma`` draft tokens (temp/probs compatibility API)."""
         self._require_bound()
         if greedy is None:
             greedy = temp <= 0
@@ -504,53 +403,63 @@ class Qwen4ExpMTPDraftModel(nn.Module):
         self.draft_lens.append(gamma)
         return draft_ids, draft_probs
 
+    def draft_block(
+        self,
+        last_bonus,
+        hidden: mx.array,
+        cache=None,
+        block_size: int = DEFAULT_DRAFT_BLOCK_SIZE,
+        sampler=None,
+        token_dtype: mx.Dtype = mx.int32,
+        greedy: bool = True,
+        temp: Optional[float] = None,
+    ) -> mx.array:
+        if temp is not None:
+            greedy = temp <= 0
+            sampler = self._temp_sampler(temp)
+        if greedy:
+            # Use the temp/probs helper shared with exo's non-greedy path.
+            draft_ids, _ = self.draft_tokens(
+                hidden,
+                last_bonus,
+                int(block_size) - 1,
+                temp=0.0,
+                token_dtype=token_dtype,
+                greedy=True,
+            )
+            self._draft_round += 1
+            if not draft_ids:
+                return mx.zeros((hidden.shape[0], 0), dtype=token_dtype)
+            return mx.concatenate([d.reshape(-1, 1) for d in draft_ids], axis=1)
+        return super().draft_block(
+            last_bonus, hidden, cache, block_size, sampler, token_dtype, greedy
+        )
+
     def accept_verified_tokens(
         self,
         verify_hidden: mx.array,
         draft_tokens: mx.array,
         accepted: int,
         new_tokens: Sequence[int],
-        temp: float = 0.0,
+        sampler=None,
         token_dtype: mx.Dtype = mx.int32,
+        greedy: bool = True,
+        temp: Optional[float] = None,
     ) -> None:
-        """Commit accepted drafts + bonus to the drafter cache."""
-        accepted = int(accepted)
-        keep_appended = min(accepted, self._round_appended)
-        trim = self._round_appended - keep_appended
-        if trim > 0:
-            for c in self._cache:
-                if hasattr(c, "trim"):
-                    c.trim(trim)
-            self._next_position -= trim
-
-        token_chunks: List[mx.array] = []
-        hidden_chunks: List[mx.array] = []
-        for idx in range(keep_appended, accepted):
-            token_chunks.append(
-                draft_tokens[:, idx : idx + 1].astype(token_dtype)
-            )
-            hidden_chunks.append(verify_hidden[:, idx : idx + 1, ...])
-        if new_tokens:
-            bonus = (
-                int(new_tokens[-1])
-                if not isinstance(new_tokens, mx.array)
-                else int(new_tokens[-1].item())
-            )
-            token_chunks.append(mx.array([[bonus]], dtype=token_dtype))
-            hidden_chunks.append(
-                verify_hidden[:, accepted : accepted + 1, ...]
-            )
-
-        if token_chunks:
-            tokens = mx.concatenate(token_chunks, axis=1)
-            hiddens = mx.concatenate(hidden_chunks, axis=1)
-            logits_hidden, pre_hc_hidden = self._forward_tokens(
-                tokens, hiddens, token_dtype
-            )
-            self._set_seed_from_hidden(logits_hidden[:, -1:, :], temp)
-            self._seed_hidden = pre_hc_hidden[:, -1:, ...]
-        self._round_appended = 0
-        self.accept_lens.append(accepted)
+        if temp is not None:
+            greedy = temp <= 0
+            sampler = self._temp_sampler(temp)
+        super().accept_verified_tokens(
+            verify_hidden,
+            draft_tokens,
+            accepted,
+            new_tokens,
+            sampler,
+            token_dtype,
+            greedy,
+        )
+        self.accept_lens.append(int(accepted))
+        self._seed_prob = None
 
 
 # Registered name expected by mlx_lm.utils._get_classes.
@@ -627,264 +536,6 @@ class Qwen4HiddenCapture:
         self.restore()
 
 
-class _LayerCapture:
-    """Transparent wrapper that records a linear decoder layer's inputs."""
-
-    def __init__(self, inner):
-        self.inner = inner
-        self.calls: List[Tuple[mx.array, mx.array, Any, Any]] = []
-
-    def __call__(
-        self,
-        hidden_states: mx.array,
-        input_ids: mx.array,
-        mask=None,
-        cache=None,
-        position_ids=None,
-    ):
-        self.calls.append((hidden_states, input_ids, mask, position_ids))
-        return self.inner(
-            hidden_states,
-            input_ids,
-            mask=mask,
-            cache=cache,
-            position_ids=position_ids,
-        )
-
-    def __getattr__(self, name: str):
-        return getattr(self.inner, name)
-
-
-def _slice_verify_arg(arg, kept: int, block: int):
-    """Slice a per-token verify-forward argument to the accepted prefix."""
-    if arg is None:
-        return None
-    if isinstance(arg, mx.array):
-        if arg.ndim >= 1 and arg.shape[-1] == block:
-            return arg[..., :kept]
-        if arg.ndim >= 2 and arg.shape[-2] == block:
-            return arg[..., :kept, :]
-        return arg
-    return arg
-
-
-class _CacheSnapshot:
-    __slots__ = (
-        "kind",
-        "linear_cache",
-        "left_padding",
-        "lengths",
-        "qsa",
-        "kv_cache_state",
-        "index_state",
-    )
-
-    def __init__(self, cache):
-        self.linear_cache = None
-        self.left_padding = None
-        self.lengths = None
-        self.qsa = None
-        self.kv_cache_state = None
-        self.index_state = None
-        if isinstance(cache, BatchQSAKVCache):
-            self.kind = "batch_qsa"
-            kv = cache.kv_cache
-            self.kv_cache_state = (
-                kv.keys,
-                kv.values,
-                kv.offset,
-                kv.left_padding,
-                kv._idx,
-            )
-            self.index_state = (
-                cache.index_keys,
-                cache.index_position_ids,
-                cache.index_offset,
-                cache.index_block_keys,
-                cache.index_block_ratio,
-            )
-        elif isinstance(cache, KVCache):
-            self.kind = "qsa"
-            self.qsa = (
-                cache.keys,
-                cache.values,
-                cache.offset,
-                getattr(cache, "index_keys", None),
-                getattr(cache, "index_position_ids", None),
-                getattr(cache, "index_block_keys", None),
-                getattr(cache, "index_block_ratio", None),
-            )
-        else:
-            self.kind = "linear"
-            self.linear_cache = list(cache.cache)
-            self.left_padding = getattr(cache, "left_padding", None)
-            self.lengths = getattr(cache, "lengths", None)
-
-    def restore(self, cache) -> None:
-        if self.kind == "batch_qsa":
-            kv = cache.kv_cache
-            (
-                kv.keys,
-                kv.values,
-                kv.offset,
-                kv.left_padding,
-                kv._idx,
-            ) = self.kv_cache_state
-            (
-                cache.index_keys,
-                cache.index_position_ids,
-                cache.index_offset,
-                cache.index_block_keys,
-                cache.index_block_ratio,
-            ) = self.index_state
-        elif self.kind == "qsa":
-            (
-                cache.keys,
-                cache.values,
-                cache.offset,
-                cache.index_keys,
-                cache.index_position_ids,
-                cache.index_block_keys,
-                cache.index_block_ratio,
-            ) = self.qsa
-        else:
-            cache.cache = list(self.linear_cache)
-            if hasattr(cache, "left_padding"):
-                cache.left_padding = self.left_padding
-            if hasattr(cache, "lengths"):
-                cache.lengths = self.lengths
-
-
-class Qwen4VerifyTransaction:
-    """Snapshot/rollback wrapper around one speculative verify forward.
-
-    Usage::
-
-        tx = Qwen4VerifyTransaction(model, caches, capture)
-        logits = model(verify_input, cache=caches)
-        hidden = capture.last
-        tx.commit(accepted, block_size)
-
-    On commit the append-only QSA KV caches are trimmed to the accepted prefix
-    and the linear-attention caches are restored to their pre-verify state and
-    advanced over just the accepted tokens (using the layer inputs recorded
-    during the verify forward).  ``abort()`` restores every cache verbatim.
-    """
-
-    def __init__(
-        self,
-        model,
-        caches: Sequence[Any],
-        capture: Optional[Qwen4HiddenCapture] = None,
-    ):
-        inner = getattr(model, "model", None)
-        if inner is None or not hasattr(inner, "layers"):
-            raise ValueError("Qwen4VerifyTransaction requires a Qwen4 model")
-        if len(inner.layers) != len(caches):
-            raise ValueError(
-                f"cache length {len(caches)} does not match layer count "
-                f"{len(inner.layers)}"
-            )
-        self.model = model
-        self._inner = inner
-        self.caches = list(caches)
-        self._owned_capture: Optional[Qwen4HiddenCapture] = None
-        if capture is None:
-            capture = Qwen4HiddenCapture(model)
-            capture.install()
-            self._owned_capture = capture
-        self.capture = capture
-        self._snapshots = [_CacheSnapshot(c) for c in self.caches]
-        self._original_layers = list(inner.layers)
-        self._wrappers: List[Optional[_LayerCapture]] = []
-        wrapped_layers = []
-        for layer in self._original_layers:
-            if getattr(layer, "is_linear", False):
-                wrapper = _LayerCapture(layer)
-                self._wrappers.append(wrapper)
-                wrapped_layers.append(wrapper)
-            else:
-                self._wrappers.append(None)
-                wrapped_layers.append(layer)
-        self._inner.layers = wrapped_layers
-        self._closed = False
-
-    def _restore_wrappers(self) -> None:
-        self._inner.layers = self._original_layers
-
-    def commit(self, accepted: int, block_size: int) -> None:
-        if self._closed:
-            return
-        kept = int(accepted) + 1
-        block_size = int(block_size)
-        if kept < 0 or kept > block_size:
-            raise ValueError(
-                f"accepted={accepted} out of range for block_size={block_size}"
-            )
-        try:
-            if kept < block_size:
-                rejected = block_size - kept
-                for _layer, cache, snap, wrapper in zip(
-                    self._inner.layers,
-                    self.caches,
-                    self._snapshots,
-                    self._wrappers,
-                ):
-                    if snap.kind in ("qsa", "batch_qsa"):
-                        if rejected > 0:
-                            cache.trim(rejected)
-                    else:
-                        snap.restore(cache)
-                        if wrapper is not None and wrapper.calls:
-                            h, tok_ids, mask, position_ids = wrapper.calls[-1]
-                            wrapper.inner(
-                                h[:, :kept],
-                                tok_ids[:, :kept],
-                                mask=_slice_verify_arg(mask, kept, block_size),
-                                cache=cache,
-                                position_ids=_slice_verify_arg(
-                                    position_ids, kept, block_size
-                                ),
-                            )
-            # Cut the lazy graph: cache states are reused by the next step.
-            for cache in self.caches:
-                if hasattr(cache, "state"):
-                    try:
-                        mx.eval(cache.state)
-                    except Exception:
-                        pass
-                else:
-                    arrays = [x for x in cache.cache if x is not None]
-                    if arrays:
-                        mx.eval(arrays)
-        finally:
-            self._restore_wrappers()
-            if self._owned_capture is not None:
-                self._owned_capture.restore()
-            self._closed = True
-
-    def abort(self) -> None:
-        if self._closed:
-            return
-        try:
-            for cache, snap in zip(self.caches, self._snapshots):
-                snap.restore(cache)
-        finally:
-            self._restore_wrappers()
-            if self._owned_capture is not None:
-                self._owned_capture.restore()
-            self._closed = True
-
-    def __enter__(self) -> "Qwen4VerifyTransaction":
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        if exc_type is not None:
-            self.abort()
-        else:
-            self.abort()
-
-
 def forward_with_hidden(
     model,
     tokens: mx.array,
@@ -932,8 +583,10 @@ def speculative_generate_greedy(
 ) -> Tuple[List[int], Dict[str, Any]]:
     """Greedy speculative decode with the Qwen4 MTP drafter.
 
-    Returns ``(tokens, stats)``.  Used by the tiny-model correctness tests and
-    as a reference implementation for the exo generator.
+    Follows the mlx_vlm MTP driver flow (``_mtp_rounds``): prefill the drafter
+    from target hidden states, draft a block, run the target verifier without
+    materialising logits, accept in one host sync, advance the drafter, then
+    commit the cache transaction.  Used by the tiny-model tests.
     """
     if isinstance(prompt, (list, tuple)):
         prompt = mx.array([list(prompt)], dtype=mx.int32)
@@ -942,7 +595,7 @@ def speculative_generate_greedy(
     gamma = int(gamma)
     if gamma <= 0:
         raise ValueError("gamma must be >= 1")
-
+    lm = getattr(model, "language_model", model)
     drafter.reset(model)
     capture = Qwen4HiddenCapture(model)
     capture.install()
@@ -957,7 +610,7 @@ def speculative_generate_greedy(
         logits, hidden = forward_with_hidden(model, prompt, cache, capture)
         mx.eval(logits, hidden)
         y = int(mx.argmax(logits[:, -1, :], axis=-1).item())
-        drafter.prefill_from_target_hidden(prompt, hidden, y, temp=0.0)
+        drafter.prefill_from_target_hidden(prompt, hidden, y, greedy=True)
         out: List[int] = []
         if eos_token_id is not None and y == eos_token_id:
             return out, stats
@@ -965,51 +618,47 @@ def speculative_generate_greedy(
 
         while len(out) < max_tokens:
             remaining = max_tokens - len(out)
-            # Propose up to gamma drafts; the verifier can accept at most
-            # gamma, and each round yields accepted + 1 tokens.
             use_gamma = min(gamma, max(1, remaining))
-            draft_ids, _ = drafter.draft_tokens(
-                hidden[:, -1:, :], y, use_gamma, temp=0.0
-            )
-            draft_tensor = mx.concatenate(
-                [d.reshape(1, 1) for d in draft_ids], axis=1
+            block_size = use_gamma + 1
+            draft_tensor = drafter.draft_block(
+                y,
+                hidden[:, -1:, :],
+                None,
+                block_size,
+                None,
+                mx.int32,
+                greedy=True,
             )
             verify_input = mx.concatenate(
                 [mx.array([[y]], dtype=mx.int32), draft_tensor], axis=1
             )
-            tx = Qwen4VerifyTransaction(model, cache, capture)
-            try:
-                verify_logits, verify_hidden = forward_with_hidden(
-                    model, verify_input, cache, capture
-                )
-                target_tokens = mx.argmax(verify_logits, axis=-1)
-                mx.eval(target_tokens, verify_hidden)
-                draft_list = [int(v) for v in draft_tensor[0].tolist()]
-                target_list = [int(v) for v in target_tokens[0].tolist()]
-                accepted = 0
-                for i in range(use_gamma):
-                    if target_list[i] == draft_list[i]:
-                        accepted += 1
-                    else:
-                        break
-                bonus = target_list[accepted]
-                tx.commit(accepted, use_gamma + 1)
-            except BaseException:
-                tx.abort()
-                raise
-
+            verify_hidden, _, tx = lm.speculative_verify_hidden(verify_input, cache)
+            target_tokens = lm.speculative_argmax_from_hidden(verify_hidden)
+            mx.async_eval(target_tokens, verify_hidden)
+            draft_list = [int(v) for v in draft_tensor.reshape(-1).tolist()]
+            target_list = [int(v) for v in target_tokens.reshape(-1).tolist()]
+            accepted = 0
+            for i in range(use_gamma):
+                if target_list[i] == draft_list[i]:
+                    accepted += 1
+                else:
+                    break
+            bonus = target_list[accepted]
+            new_tokens = draft_list[:accepted] + [bonus]
             drafter.accept_verified_tokens(
                 verify_hidden,
                 draft_tensor,
                 accepted,
-                [bonus],
-                temp=0.0,
+                new_tokens,
+                None,
+                mx.int32,
+                greedy=True,
             )
+            commit_speculative_round(lm, cache, tx, accepted, block_size)
             stats["rounds"] += 1
             stats["proposed"] += use_gamma
             stats["accepted"] += accepted
             stats["tokens_per_round"].append(accepted + 1)
-            new_tokens = draft_list[:accepted] + [bonus]
             for token in new_tokens:
                 if len(out) >= max_tokens:
                     break

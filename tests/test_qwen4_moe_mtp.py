@@ -23,6 +23,8 @@ from mlx_lm.models.qwen4_exp_mtp import (
 )
 from mlx_lm.models.qwen4_moe import Model as TargetModel
 from mlx_lm.models.qwen4_moe import ModelArgs as TargetArgs
+from mlx_lm.models.qwen4_moe import Qwen4LinearCache
+from mlx_lm.models.speculative_cache import commit_speculative_round
 
 from test_qwen4_moe import TINY_CONFIG, _greedy_lm
 
@@ -149,3 +151,71 @@ def test_runtime_block_size_override():
         }
     )
     assert args.block_size == 2
+
+
+def _assert_linear_cache_close(a, b, tol=2e-4):
+    """Compare two Qwen4LinearCache states array-by-array."""
+    assert isinstance(a, Qwen4LinearCache) and isinstance(b, Qwen4LinearCache)
+    for slot, (xa, xb) in enumerate(zip(a.cache, b.cache)):
+        if xa is None or xb is None:
+            assert xa is None and xb is None, f"slot {slot}: {xa} vs {xb}"
+            continue
+        mx.eval(xa, xb)
+        assert tuple(xa.shape) == tuple(xb.shape), f"slot {slot}: {xa.shape} vs {xb.shape}"
+        diff = float(
+            mx.max(mx.abs(xa.astype(mx.float32) - xb.astype(mx.float32))).item()
+        )
+        assert diff <= tol, f"slot {slot}: max diff {diff}"
+
+
+def test_verify_commit_selects_recorded_states_without_replay(monkeypatch):
+    """Fork-style commit selects recorded GDN/conv states; no layer replay."""
+    import mlx_lm.models.qwen4_moe as qm
+
+    target, _ = _build_pair(target_seed=7, drafter_seed=123)
+    lm = target.language_model
+    prompt = mx.array([[1, 2, 3, 4, 1, 2, 3, 4, 1, 2]], dtype=mx.int32)
+    verify_input = mx.array([[11, 22, 33, 44]], dtype=mx.int32)
+
+    def primed():
+        cache = target.make_cache()
+        mx.eval(target(prompt, cache=cache))
+        return cache
+
+    # Reference caches computed before monkeypatching the layer call.
+    ref_partial = primed()
+    mx.eval(target(verify_input[:, :2], cache=ref_partial))
+    ref_full = primed()
+    mx.eval(target(verify_input, cache=ref_full))
+
+    layer_ids = [id(layer) for layer in target.model.layers]
+    # Partial accept: accepted=1 => keep first 2 tokens (state after token 1).
+    cache = primed()
+    hidden, _, tx = lm.speculative_verify_hidden(verify_input, cache)
+    mx.eval(hidden)
+    assert [id(layer) for layer in target.model.layers] == layer_ids
+    # All-accepted: accepted=3 => final state is already correct.
+    cache_all = primed()
+    hidden_all, _, tx_all = lm.speculative_verify_hidden(verify_input, cache_all)
+    mx.eval(hidden_all)
+    assert [id(layer) for layer in target.model.layers] == layer_ids
+
+    def fail_layer(*_args, **_kwargs):
+        raise AssertionError(
+            "speculative commit replayed decoder layers; expected recorded-state selection"
+        )
+
+    monkeypatch.setattr(qm.Qwen4DecoderLayer, "__call__", fail_layer)
+    commit_speculative_round(lm, cache, tx, 1, 4)
+    commit_speculative_round(lm, cache_all, tx_all, 3, 4)
+
+    for a, b in zip(cache, ref_partial):
+        if isinstance(a, Qwen4LinearCache):
+            _assert_linear_cache_close(a, b)
+        elif hasattr(a, "offset"):
+            assert a.offset == b.offset
+    for a, b in zip(cache_all, ref_full):
+        if isinstance(a, Qwen4LinearCache):
+            _assert_linear_cache_close(a, b)
+        elif hasattr(a, "offset"):
+            assert a.offset == b.offset
