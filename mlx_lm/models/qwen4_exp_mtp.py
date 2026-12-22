@@ -41,6 +41,7 @@ from mlx.utils import tree_flatten
 
 from .cache import ArraysCache, KVCache
 from .qwen4_moe import (
+    BatchQSAKVCache,
     ModelArgs as Qwen4MoeModelArgs,
     QSAKVCache,
     Qwen4DecoderLayer,
@@ -670,14 +671,42 @@ def _slice_verify_arg(arg, kept: int, block: int):
 
 
 class _CacheSnapshot:
-    __slots__ = ("kind", "linear_cache", "left_padding", "lengths", "qsa")
+    __slots__ = (
+        "kind",
+        "linear_cache",
+        "left_padding",
+        "lengths",
+        "qsa",
+        "kv_cache_state",
+        "index_state",
+    )
 
     def __init__(self, cache):
-        if isinstance(cache, KVCache):
+        self.linear_cache = None
+        self.left_padding = None
+        self.lengths = None
+        self.qsa = None
+        self.kv_cache_state = None
+        self.index_state = None
+        if isinstance(cache, BatchQSAKVCache):
+            self.kind = "batch_qsa"
+            kv = cache.kv_cache
+            self.kv_cache_state = (
+                kv.keys,
+                kv.values,
+                kv.offset,
+                kv.left_padding,
+                kv._idx,
+            )
+            self.index_state = (
+                cache.index_keys,
+                cache.index_position_ids,
+                cache.index_offset,
+                cache.index_block_keys,
+                cache.index_block_ratio,
+            )
+        elif isinstance(cache, KVCache):
             self.kind = "qsa"
-            self.linear_cache = None
-            self.left_padding = None
-            self.lengths = None
             self.qsa = (
                 cache.keys,
                 cache.values,
@@ -692,10 +721,25 @@ class _CacheSnapshot:
             self.linear_cache = list(cache.cache)
             self.left_padding = getattr(cache, "left_padding", None)
             self.lengths = getattr(cache, "lengths", None)
-            self.qsa = None
 
     def restore(self, cache) -> None:
-        if self.kind == "qsa":
+        if self.kind == "batch_qsa":
+            kv = cache.kv_cache
+            (
+                kv.keys,
+                kv.values,
+                kv.offset,
+                kv.left_padding,
+                kv._idx,
+            ) = self.kv_cache_state
+            (
+                cache.index_keys,
+                cache.index_position_ids,
+                cache.index_offset,
+                cache.index_block_keys,
+                cache.index_block_ratio,
+            ) = self.index_state
+        elif self.kind == "qsa":
             (
                 cache.keys,
                 cache.values,
@@ -788,7 +832,7 @@ class Qwen4VerifyTransaction:
                     self._snapshots,
                     self._wrappers,
                 ):
-                    if isinstance(cache, KVCache):
+                    if snap.kind in ("qsa", "batch_qsa"):
                         if rejected > 0:
                             cache.trim(rejected)
                     else:
@@ -806,8 +850,11 @@ class Qwen4VerifyTransaction:
                             )
             # Cut the lazy graph: cache states are reused by the next step.
             for cache in self.caches:
-                if isinstance(cache, KVCache):
-                    mx.eval(cache.state)
+                if hasattr(cache, "state"):
+                    try:
+                        mx.eval(cache.state)
+                    except Exception:
+                        pass
                 else:
                     arrays = [x for x in cache.cache if x is not None]
                     if arrays:
