@@ -15,6 +15,8 @@ from typing import Any, Callable, Dict, List, Optional, Union
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx.nn.layers.distributed import shard_inplace, sum_gradients
+from mlx.utils import tree_map
 
 from .activations import swiglu
 from .base import (
@@ -1106,6 +1108,7 @@ class Qwen4GatedDeltaNet(nn.Module):
         )
 
         self.out_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
+        self.sharding_group = None
 
     def _causal_conv1d_decode(self, conv_input: mx.array) -> mx.array:
         cached = getattr(self, "_qwen3_5_decode_conv_weight", None)
@@ -1141,6 +1144,8 @@ class Qwen4GatedDeltaNet(nn.Module):
         cache: Optional[Any] = None,
     ) -> mx.array:
         B, S, _ = inputs.shape
+        if self.sharding_group is not None:
+            inputs = sum_gradients(self.sharding_group)(inputs)
         mixed_qkv = self.in_proj_qkv(inputs)
         z = self.in_proj_z(inputs)
         b, a = self._project_gates(inputs)
@@ -1212,7 +1217,10 @@ class Qwen4GatedDeltaNet(nn.Module):
             cache.advance(S)
 
         out = self.norm(out, z)
-        return self.out_proj(out.reshape(B, S, -1))
+        out = self.out_proj(out.reshape(B, S, -1))
+        if self.sharding_group is not None:
+            out = mx.distributed.all_sum(out, group=self.sharding_group)
+        return out
 
 
 class Qwen4QSAIndexer(nn.Module):
@@ -1510,6 +1518,13 @@ class Qwen4Attention(nn.Module):
             rope_parameters=config.rope_parameters,
         )
         self.indexer = Qwen4QSAIndexer(config, self.rotary_emb)
+        self.sharding_group = None
+
+    def _project_output(self, output, gate):
+        out = self.o_proj(output * mx.sigmoid(gate))
+        if self.sharding_group is not None:
+            out = mx.distributed.all_sum(out, group=self.sharding_group)
+        return out
 
     def _prepare_projected_qkv(
         self,
@@ -1587,7 +1602,7 @@ class Qwen4Attention(nn.Module):
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
         )
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        return self.o_proj(output * mx.sigmoid(gate))
+        return self._project_output(output, gate)
 
     def __call__(
         self,
@@ -1596,6 +1611,8 @@ class Qwen4Attention(nn.Module):
         cache: Optional[Any] = None,
         position_ids: Optional[mx.array] = None,
     ) -> mx.array:
+        if self.sharding_group is not None:
+            x = sum_gradients(self.sharding_group)(x)
         selection = self.indexer.select(x, cache, position_ids)
         if selection is None:
             return self._attention(x, mask, cache, position_ids)
@@ -1641,7 +1658,7 @@ class Qwen4Attention(nn.Module):
             mask_factory=lambda: self.indexer.build_mask(selection),
         )
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        return self.o_proj(output * mx.sigmoid(gate))
+        return self._project_output(output, gate)
 
 
 class Qwen4GatedResidual(nn.Module):
@@ -1730,12 +1747,15 @@ class Qwen4SparseMoeBlock(nn.Module):
 
         self.shared_expert = Qwen4MLP(dim, shared_expert_intermediate_size)
         self.shared_expert_gate = nn.Linear(dim, 1, bias=False)
+        self.sharding_group = None
 
     def _shared_expert_scale(self, x: mx.array) -> mx.array:
         gate = _row_invariant_quantized_projection(self.shared_expert_gate, x)
         return mx.sigmoid(gate)
 
     def __call__(self, x: mx.array) -> mx.array:
+        if self.sharding_group is not None:
+            x = sum_gradients(self.sharding_group)(x)
         gates = self.gate(x)
         gates = mx.softmax(gates, axis=-1, precise=True)
 
@@ -1751,8 +1771,10 @@ class Qwen4SparseMoeBlock(nn.Module):
 
         shared_y = self.shared_expert(x)
         shared_y = self._shared_expert_scale(x) * shared_y
-
-        return y + shared_y
+        y = y + shared_y
+        if self.sharding_group is not None:
+            y = mx.distributed.all_sum(y, group=self.sharding_group)
+        return y
 
 
 _MASK64 = (1 << 64) - 1
@@ -3170,6 +3192,127 @@ class Model(nn.Module):
 
     def make_cache(self):
         return self.language_model.make_cache()
+
+    def shard(self, group: Optional[mx.distributed.Group] = None):
+        """Tensor-parallel shard the model in place (no-op for world size 1)."""
+
+        if group is None:
+            try:
+                group = mx.distributed.init()
+            except Exception:
+                return self
+        N = group.size()
+        if N <= 1:
+            return self
+        rank = group.rank()
+
+        def conv_sharding(key_dim):
+            return lambda p, w: (0, [key_dim, 2 * key_dim])
+
+        def repeat_kv_linear(linear, kv_heads):
+            if N <= kv_heads:
+                if kv_heads % N:
+                    raise ValueError(
+                        f"num_key_value_heads={kv_heads} is not divisible by {N}"
+                    )
+                return
+            if N % kv_heads:
+                raise ValueError(
+                    f"group size {N} is not a multiple of kv heads {kv_heads}"
+                )
+            factor = N // kv_heads
+
+            def _repeat(p):
+                shape = p.shape
+                p = p.reshape(kv_heads, shape[0] // kv_heads, *shape[1:])
+                p = mx.repeat(p, factor, axis=0)
+                return p.reshape(-1, *shape[1:])
+
+            linear.update(tree_map(_repeat, linear.parameters()))
+
+        for layer in self.layers:
+            if layer.is_linear:
+                linear_attn = layer.linear_attn
+                if linear_attn.num_k_heads % N or linear_attn.num_v_heads % N:
+                    raise ValueError(
+                        "linear attention heads "
+                        f"{linear_attn.num_k_heads}/{linear_attn.num_v_heads} "
+                        f"are not divisible by {N}"
+                    )
+                key_dim = linear_attn.key_dim
+                linear_attn.sharding_group = group
+                shard_inplace(
+                    linear_attn.conv1d, conv_sharding(key_dim), group=group
+                )
+                linear_attn.conv1d.groups //= N
+                shard_inplace(
+                    linear_attn.in_proj_qkv,
+                    "all-to-sharded",
+                    segments=[key_dim, 2 * key_dim],
+                    group=group,
+                )
+                shard_inplace(
+                    linear_attn.in_proj_z, "all-to-sharded", group=group
+                )
+                shard_inplace(
+                    linear_attn.in_proj_b, "all-to-sharded", group=group
+                )
+                shard_inplace(
+                    linear_attn.in_proj_a, "all-to-sharded", group=group
+                )
+                linear_attn.dt_bias = mx.contiguous(
+                    mx.split(linear_attn.dt_bias, N)[rank]
+                )
+                linear_attn.A_log = mx.contiguous(
+                    mx.split(linear_attn.A_log, N)[rank]
+                )
+                shard_inplace(
+                    linear_attn.out_proj, "sharded-to-all", group=group
+                )
+                linear_attn.num_k_heads //= N
+                linear_attn.num_v_heads //= N
+                linear_attn.key_dim //= N
+                linear_attn.value_dim //= N
+                linear_attn.conv_dim //= N
+            else:
+                attention = layer.self_attn
+                if attention.num_attention_heads % N:
+                    raise ValueError(
+                        f"num_attention_heads={attention.num_attention_heads} "
+                        f"is not divisible by {N}"
+                    )
+                # The indexer stays replicated so every rank selects the same
+                # QSA blocks; q/k/v/o attend to the locally sharded heads.
+                attention.sharding_group = group
+                shard_inplace(attention.q_proj, "all-to-sharded", group=group)
+                repeat_kv_linear(attention.k_proj, attention.num_key_value_heads)
+                repeat_kv_linear(attention.v_proj, attention.num_key_value_heads)
+                shard_inplace(attention.k_proj, "all-to-sharded", group=group)
+                shard_inplace(attention.v_proj, "all-to-sharded", group=group)
+                shard_inplace(attention.o_proj, "sharded-to-all", group=group)
+                attention.num_attention_heads //= N
+                attention.num_key_value_heads = max(
+                    1, attention.num_key_value_heads // N
+                )
+
+            mlp = layer.mlp
+            # Router gate and shared_expert_gate stay replicated so all ranks
+            # pick the same experts/scores; projections are reduced once.
+            mlp.sharding_group = group
+            shard_inplace(mlp.switch_mlp.gate_proj, "all-to-sharded", group=group)
+            shard_inplace(mlp.switch_mlp.down_proj, "sharded-to-all", group=group)
+            shard_inplace(mlp.switch_mlp.up_proj, "all-to-sharded", group=group)
+            shard_inplace(
+                mlp.shared_expert.gate_proj, "all-to-sharded", group=group
+            )
+            shard_inplace(
+                mlp.shared_expert.down_proj, "sharded-to-all", group=group
+            )
+            shard_inplace(
+                mlp.shared_expert.up_proj, "all-to-sharded", group=group
+            )
+            mx.eval(layer.parameters())
+        return self
 
     def sanitize(self, weights):
         sanitized = {}
