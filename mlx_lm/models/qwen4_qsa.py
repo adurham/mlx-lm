@@ -210,15 +210,12 @@ class QSAKVCache(KVCache):
         if start < written and any(
             getattr(user, kind) > start for user in history.users if user is not self
         ):
+            # Another cache still reads the rows that would change here.
             new = history.copy_of(self.offset, self.index_offset)
-            for user in list(history.users):
-                # The shorter snapshots can read either copy. All of them take the new
-                # one, so that the old buffers are free when the longer caches are gone.
-                if user is self or (
-                    user.offset <= self.offset
-                    and user.index_offset <= self.index_offset
-                ):
-                    user._use(new)
+            # A pending copy would hold the old buffers, and the next write of the other
+            # cache would have to copy them.
+            mx.eval(new.arrays())
+            self._use(new)
         return self.history
 
     # Attention rows

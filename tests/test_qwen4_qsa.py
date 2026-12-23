@@ -271,10 +271,9 @@ def test_a_snapshot_shares_the_rows_until_the_two_differ(how):
 
     fork = snapshot.share()
     _close(_run(attn, b, [4, *[1] * 5], fork)[0], want_b)
-    assert fork.history is not live.history
-    # The snapshot goes with the copy, so the old buffers belong to `live` alone.
-    assert snapshot.history is fork.history
-    assert set(live.history.users) == {live}
+    # Only the cache that went another way has a copy.
+    assert set(fork.history.users) == {fork}
+    assert set(live.history.users) == {live, snapshot}
     _close(_run(attn, a[:, 5:], [1] * 4, live)[0], want_a[:, 5:])
 
 
