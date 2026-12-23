@@ -37,15 +37,18 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
-from .cache import KVCache
+
+from mlx_lm.layers.attention import create_attention_mask
+
 from .qwen4_moe import (
     BatchQSAKVCache,
-    ModelArgs as Qwen4MoeModelArgs,
+)
+from .qwen4_moe import ModelArgs as Qwen4MoeModelArgs
+from .qwen4_moe import (
     QSAKVCache,
     Qwen4DecoderLayer,
     Qwen4GatedResidual,
     Qwen4RMSNorm,
-    _create_qwen4_exp_attention_mask,
     _move_expert_projection,
     _split_expert_projection,
     _stack_expert_projection,
@@ -307,7 +310,7 @@ class Qwen4ExpMTPDraftModel(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
         position_ids = self._position_ids(length=tokens.shape[1])
-        mask = _create_qwen4_exp_attention_mask(hidden, cache[0])
+        mask = create_attention_mask(hidden, cache[0])
         for layer, layer_cache in zip(self.layers, cache):
             hidden = layer(
                 hidden,
@@ -671,51 +674,16 @@ def _slice_verify_arg(arg, kept: int, block: int):
 
 
 class _CacheSnapshot:
-    __slots__ = (
-        "kind",
-        "linear_cache",
-        "left_padding",
-        "lengths",
-        "qsa",
-        "kv_cache_state",
-        "index_state",
-    )
+    __slots__ = ("kind", "linear_cache", "left_padding", "lengths", "qsa")
 
     def __init__(self, cache):
         self.linear_cache = None
         self.left_padding = None
         self.lengths = None
         self.qsa = None
-        self.kv_cache_state = None
-        self.index_state = None
-        if isinstance(cache, BatchQSAKVCache):
-            self.kind = "batch_qsa"
-            kv = cache.kv_cache
-            self.kv_cache_state = (
-                kv.keys,
-                kv.values,
-                kv.offset,
-                kv.left_padding,
-                kv._idx,
-            )
-            self.index_state = (
-                cache.index_keys,
-                cache.index_position_ids,
-                cache.index_offset,
-                cache.index_block_keys,
-                cache.index_block_ratio,
-            )
-        elif isinstance(cache, KVCache):
+        if isinstance(cache, (QSAKVCache, BatchQSAKVCache)):
             self.kind = "qsa"
-            self.qsa = (
-                cache.keys,
-                cache.values,
-                cache.offset,
-                getattr(cache, "index_keys", None),
-                getattr(cache, "index_position_ids", None),
-                getattr(cache, "index_block_keys", None),
-                getattr(cache, "index_block_ratio", None),
-            )
+            self.qsa = cache.share()
         else:
             self.kind = "linear"
             self.linear_cache = list(cache.cache)
@@ -723,32 +691,8 @@ class _CacheSnapshot:
             self.lengths = getattr(cache, "lengths", None)
 
     def restore(self, cache) -> None:
-        if self.kind == "batch_qsa":
-            kv = cache.kv_cache
-            (
-                kv.keys,
-                kv.values,
-                kv.offset,
-                kv.left_padding,
-                kv._idx,
-            ) = self.kv_cache_state
-            (
-                cache.index_keys,
-                cache.index_position_ids,
-                cache.index_offset,
-                cache.index_block_keys,
-                cache.index_block_ratio,
-            ) = self.index_state
-        elif self.kind == "qsa":
-            (
-                cache.keys,
-                cache.values,
-                cache.offset,
-                cache.index_keys,
-                cache.index_position_ids,
-                cache.index_block_keys,
-                cache.index_block_ratio,
-            ) = self.qsa
+        if self.kind == "qsa":
+            cache.assign(self.qsa)
         else:
             cache.cache = list(self.linear_cache)
             if hasattr(cache, "left_padding"):
@@ -832,7 +776,7 @@ class Qwen4VerifyTransaction:
                     self._snapshots,
                     self._wrappers,
                 ):
-                    if snap.kind in ("qsa", "batch_qsa"):
+                    if snap.kind == "qsa":
                         if rejected > 0:
                             cache.trim(rejected)
                     else:
