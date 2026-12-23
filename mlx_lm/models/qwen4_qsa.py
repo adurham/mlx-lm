@@ -15,7 +15,7 @@ except for the scan of the index (256 bytes per block of 4 tokens).
 """
 
 import weakref
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Any, Callable, List, NamedTuple, Optional, Sequence, Tuple
 
 import mlx.core as mx
@@ -718,6 +718,11 @@ def _steps(n: int) -> mx.array:
     return mx.array(list(range(n)), dtype=mx.int32)
 
 
+@partial(mx.compile, shapeless=True)
+def _rows_of_blocks(blocks, steps, ratio):
+    return blocks.astype(mx.int32) * ratio + steps
+
+
 def select_rows(
     queries: mx.array, keys: mx.array, start: int, *, ratio: int, topk: int
 ) -> Optional[Selection]:
@@ -736,8 +741,9 @@ def select_rows(
     if length == 1:
         scores = block_scores(queries, keys, blocks)
         top = mx.argpartition(scores, kth=-topk, axis=-1)[..., -topk:]
-        top = mx.stop_gradient(top).astype(mx.int32)
-        rows = (top[..., None] * ratio + _steps(ratio)).reshape(batch, 1, -1)
+        top = mx.stop_gradient(top)
+        rows = _rows_of_blocks(top[..., None], _steps(ratio), ratio)
+        rows = rows.reshape(batch, 1, -1)
         if stop % ratio:
             own = mx.array(list(range(blocks * ratio, stop)), dtype=mx.int32)
             own = mx.broadcast_to(own, (batch, 1, own.size))

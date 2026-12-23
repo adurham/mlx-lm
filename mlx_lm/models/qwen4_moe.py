@@ -8,7 +8,7 @@ import math
 import os
 import re
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Any, Dict, List, Optional, Union
 
 import mlx.core as mx
@@ -17,6 +17,8 @@ import numpy as np
 from mlx.nn.layers.distributed import shard_inplace, sum_gradients
 from mlx.utils import tree_map
 
+from mlx_lm.kernels import hyper_connection
+from mlx_lm.kernels.rms_norm import rms_norm
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.distributed import gather_last_axis
@@ -25,10 +27,12 @@ from mlx_lm.layers.recurrent import gated_delta_update
 
 from .base import BaseModelArgs
 from .cache import ArraysCache
+from .qwen4_qsa import (  # noqa: F401 (part of this module's interface)
+    QSAQuantizedKVCache,
+)
 from .qwen4_qsa import (
     BatchQSAKVCache,
     QSAKVCache,
-    QSAQuantizedKVCache,  # noqa: F401 (part of this module's interface)
     Selection,
     attend,
     select_rows,
@@ -170,22 +174,6 @@ def _stack_linear_rows(cache, rows, layer) -> None:
             cache[index] = mx.concatenate(states, axis=0)
 
 
-@lru_cache(maxsize=None)
-def _qwen4_rms_norm(group_size: int | None, eps: float):
-    @mx.compile
-    def normalize(x, weight):
-        dtype = x.dtype
-        y = x.astype(mx.float32)
-        if group_size is not None:
-            y = y.reshape(*y.shape[:-1], -1, group_size)
-            weight = weight.reshape(-1, group_size)
-        y = y * mx.rsqrt(mx.mean(mx.square(y), axis=-1, keepdims=True) + eps)
-        y = y * (1.0 + weight.astype(mx.float32))
-        return y.reshape(x.shape).astype(dtype)
-
-    return normalize
-
-
 class Qwen4RMSNorm(nn.Module):
     """Qwen4 RMSNorm, whose checkpoint weights are centered at zero."""
 
@@ -198,7 +186,25 @@ class Qwen4RMSNorm(nn.Module):
         self.weight = mx.zeros(dim)
 
     def __call__(self, x: mx.array) -> mx.array:
-        return _qwen4_rms_norm(self.group_size, self.eps)(x, self.weight)
+        return rms_norm(
+            x,
+            self.weight,
+            self.eps,
+            self.group_size,
+            use_kernel=not self.training,
+        )
+
+
+@partial(mx.compile, shapeless=True)
+def _sigmoid_gated(x, gate):
+    gate = mx.sigmoid(gate.astype(mx.float32))
+    return (x.astype(mx.float32) * gate).astype(x.dtype)
+
+
+@partial(mx.compile, shapeless=True)
+def _silu_gated(x, gate):
+    gate = nn.silu(gate.astype(mx.float32))
+    return (x.astype(mx.float32) * gate).astype(x.dtype)
 
 
 class Qwen4RMSNormGated(nn.Module):
@@ -209,14 +215,8 @@ class Qwen4RMSNormGated(nn.Module):
         self.weight = mx.ones(dim)
 
     def __call__(self, x: mx.array, gate: mx.array) -> mx.array:
-        dtype = x.dtype
-        y = mx.fast.rms_norm(x, self.weight, self.eps).astype(mx.float32)
-        gate = gate.astype(mx.float32)
-        if self.activation == "sigmoid":
-            gate = mx.sigmoid(gate)
-        else:
-            gate = nn.silu(gate)
-        return (y * gate).astype(dtype)
+        gated = _sigmoid_gated if self.activation == "sigmoid" else _silu_gated
+        return gated(mx.fast.rms_norm(x, self.weight, self.eps), gate)
 
 
 def _compute_inv_freq(dim: int, base: float):
@@ -377,6 +377,21 @@ class Qwen4RotaryEmbedding(nn.Module):
         return self.apply_rotary(x, x, position_ids)[0]
 
 
+@partial(mx.compile, shapeless=True)
+def _conv_4(x0, x1, x2, x3, w0, w1, w2, w3):
+    # Written out, this is one dispatch. A sum over an axis would be four.
+    x = [v.astype(mx.float32) for v in (x0, x1, x2, x3)]
+    out = x[0] * w0 + x[1] * w1 + x[2] * w2 + x[3] * w3
+    return nn.silu(out.astype(x3.dtype))
+
+
+@lru_cache(maxsize=None)
+def _constant(size: int, value: float, dtype: mx.Dtype) -> mx.array:
+    x = mx.full((size,), value, dtype=dtype)
+    mx.eval(x)
+    return x
+
+
 class Qwen4GatedDeltaNet(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -426,26 +441,24 @@ class Qwen4GatedDeltaNet(nn.Module):
         self.out_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
         self.sharding_group = None
 
-    def _causal_conv1d_decode(self, conv_input: mx.array) -> mx.array:
-        cached = getattr(self, "_qwen3_5_decode_conv_weight", None)
-        cache_key = id(self.conv1d.weight)
-        if cached is None or cached[0] != cache_key:
-            weight = self.conv1d.weight[:, :, 0].T.astype(mx.float32)
-            mx.eval(weight)
-            cached = (cache_key, weight)
-            self._qwen3_5_decode_conv_weight = cached
-        weight = cached[1]
-        x = conv_input.astype(mx.float32)
-        out = mx.sum(x * weight[None, :, :], axis=1)
-        return out.astype(conv_input.dtype)[:, None, :]
+    def _conv_step(self, state: mx.array, x: mx.array) -> mx.array:
+        """silu of the causal convolution for one token `x` [B, 1, C] after `state`."""
+        weight, cached = self.conv1d.weight, self.__dict__.get("_step_weights")
+        if cached is None or cached[0] is not weight:
+            rows = [weight[None, None, :, i, 0].astype(mx.float32) for i in range(4)]
+            rows = [mx.contiguous(row) for row in rows]
+            mx.eval(rows)
+            cached = (weight, rows)
+            object.__setattr__(self, "_step_weights", cached)
+        return _conv_4(*mx.split(state, 3, axis=1), x, *cached[1])
 
     def _normalize_qk(self, q: mx.array, k: mx.array):
-        # Transformers/FLA uses L2 normalization (epsilon after the sum),
-        # followed by the usual 1/sqrt(head_dim) query scaling.
-        scale = q.shape[-1] ** -0.5
-        q = q * mx.rsqrt(mx.sum(mx.square(q), axis=-1, keepdims=True) + 1e-6)
-        k = k * mx.rsqrt(mx.sum(mx.square(k), axis=-1, keepdims=True) + 1e-6)
-        return q * scale, k
+        # Transformers/FLA uses L2 normalization (epsilon after the sum), followed by the
+        # usual 1/sqrt(head_dim) query scaling. That is an RMS norm times a constant.
+        dims = q.shape[-1]
+        q = mx.fast.rms_norm(q, _constant(dims, 1 / dims, q.dtype), 1e-6 / dims)
+        k = mx.fast.rms_norm(k, _constant(dims, dims**-0.5, k.dtype), 1e-6 / dims)
+        return q, k
 
     def _project_gates(self, inputs: mx.array):
         return (
@@ -491,10 +504,10 @@ class Qwen4GatedDeltaNet(nn.Module):
             _qwen4_cache_window_update(cache, 0, conv_input, self.conv_kernel_size - 1)
         if (
             S == 1
-            and conv_input.shape[1] == self.conv_kernel_size
+            and self.conv_kernel_size == 4
             and self.conv1d.weight.dtype in (mx.bfloat16, mx.float16)
         ):
-            conv_out = nn.silu(self._causal_conv1d_decode(conv_input))
+            conv_out = self._conv_step(conv_state, mixed_qkv)
         else:
             conv_out = nn.silu(self.conv1d(conv_input))
 
@@ -532,6 +545,11 @@ class Qwen4GatedDeltaNet(nn.Module):
         if self.sharding_group is not None:
             out = mx.distributed.all_sum(out, group=self.sharding_group)
         return out
+
+
+@partial(mx.compile, shapeless=True)
+def _gated_output(x, gate):
+    return x * mx.sigmoid(gate)
 
 
 class Qwen4QSAIndexer(nn.Module):
@@ -699,7 +717,7 @@ class Qwen4Attention(nn.Module):
             out = mx.concatenate(outs, axis=0)
 
         out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        out = self.o_proj(out * mx.sigmoid(gate))
+        out = self.o_proj(_gated_output(out, gate))
         if self.sharding_group is not None:
             out = mx.distributed.all_sum(out, group=self.sharding_group)
         return out
@@ -727,6 +745,51 @@ class Qwen4GatedResidual(nn.Module):
                 hc_hidden_size, self.hc_count, bias=False
             )
 
+    def mix(self, streams: mx.array, pending=None):
+        """The input of a block, the streams, and the gates for the block's output.
+
+        ``pending`` is the output of the block before with its gates, to add first.
+        """
+        if self._fused(streams):
+            return hyper_connection.mix(
+                streams,
+                pending,
+                self.hc_count,
+                self.hc_norm.weight,
+                self.hc_norm.eps,
+                self.input_mix_weight_down,
+                self.input_mix_weight_up,
+                self.block_inject_weight,
+            )
+        if pending is not None:
+            streams = _inject(streams, *pending)
+        return self(streams)
+
+    def _fused(self, streams: mx.array) -> bool:
+        if (
+            streams.size > hyper_connection.MAX_TOKENS * streams.shape[-1]
+            or self.training
+            or "block_inject_weight" not in self
+        ):
+            return False
+        # The weights can change (loading, quantization), so remember for which it was.
+        weight, checked = self.input_mix_weight_down.weight, self.__dict__.get(
+            "_checked"
+        )
+        if checked is None or checked[0] is not weight:
+            fused = hyper_connection.supports(
+                streams.dtype,
+                self.hc_count,
+                self.hidden_size,
+                self.input_mix_weight_down.weight.shape[0],
+                self.input_mix_weight_down,
+                self.input_mix_weight_up,
+                self.block_inject_weight,
+            )
+            checked = (weight, fused)
+            object.__setattr__(self, "_checked", checked)
+        return checked[1]
+
     def __call__(self, hyper_input: mx.array):
         normed = self.hc_norm(hyper_input)
         activate, mix_streams, injection_gate = _qwen4_hyper_pointwise(
@@ -741,6 +804,18 @@ class Qwen4GatedResidual(nn.Module):
         )
         injection_weights = injection_gate(injection)
         return mixed_input, hyper_input, injection_weights
+
+
+@mx.compile
+def _add_gated(streams, output, gates):
+    return streams + output * gates
+
+
+def _inject(streams: mx.array, output: mx.array, gates: mx.array) -> mx.array:
+    """Add the output of a block to the residual streams."""
+    split = streams.reshape(*gates.shape, -1)
+    added = _add_gated(split, output[..., None, :], gates[..., None])
+    return added.reshape(streams.shape)
 
 
 @lru_cache(maxsize=None)
@@ -775,6 +850,11 @@ class Qwen4MLP(nn.Module):
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
 
+@partial(mx.compile, shapeless=True)
+def _shared_scaled(y, gate):
+    return mx.sigmoid(gate) * y
+
+
 class Qwen4SparseMoeBlock(nn.Module):
     def __init__(self, args):
         super().__init__()
@@ -793,29 +873,27 @@ class Qwen4SparseMoeBlock(nn.Module):
         self.shared_expert_gate = nn.Linear(dim, 1, bias=False)
         self.sharding_group = None
 
-    def _shared_expert_scale(self, x: mx.array) -> mx.array:
-        gate = _row_invariant_quantized_projection(self.shared_expert_gate, x)
-        return mx.sigmoid(gate)
-
     def __call__(self, x: mx.array) -> mx.array:
         if self.sharding_group is not None:
             x = sum_gradients(self.sharding_group)(x)
         gates = self.gate(x)
-        gates = mx.softmax(gates, axis=-1, precise=True)
-
         k = self.top_k
         inds = mx.argpartition(gates, kth=-k, axis=-1)[..., -k:]
         inds = mx.stop_gradient(inds)
-        scores = mx.take_along_axis(gates, inds, axis=-1)
         if self.norm_topk_prob:
-            scores = scores / scores.sum(axis=-1, keepdims=True)
+            # The normalized probabilities of the k best are the softmax of only these.
+            scores = mx.take_along_axis(gates, inds, axis=-1)
+            scores = mx.softmax(scores, axis=-1, precise=True)
+        else:
+            scores = mx.softmax(gates, axis=-1, precise=True)
+            scores = mx.take_along_axis(scores, inds, axis=-1)
 
         y = self.switch_mlp(x, inds)
-        y = (y * scores[..., None]).sum(axis=-2)
-
-        shared_y = self.shared_expert(x)
-        shared_y = self._shared_expert_scale(x) * shared_y
-        y = y + shared_y
+        shared_y = _shared_scaled(
+            self.shared_expert(x),
+            _row_invariant_quantized_projection(self.shared_expert_gate, x),
+        )
+        y = mx.addmm(shared_y[..., None, :], scores[..., None, :], y).squeeze(-2)
         if self.sharding_group is not None:
             y = mx.distributed.all_sum(y, group=self.sharding_group)
         return y
@@ -1158,22 +1236,15 @@ class Qwen4DecoderLayer(nn.Module):
                 hidden_states, input_ids, cache, mask
             )
 
-        mixed, hyper_input, injection_weights = self.attn_hyper_connection(
-            hidden_states
-        )
+        mixed, streams, gates = self.attn_hyper_connection.mix(hidden_states)
         if self.is_linear:
             branch = self.linear_attn(mixed, mask=mask, cache=cache)
         else:
             branch = self.self_attn(
                 mixed, mask=mask, cache=cache, position_ids=position_ids
             )
-        injection = branch[..., None, :] * injection_weights[..., None]
-        hidden_states = hyper_input + injection.reshape(*hyper_input.shape)
-
-        mixed, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
-        branch = self.mlp(mixed)
-        injection = branch[..., None, :] * injection_weights[..., None]
-        return hyper_input + injection.reshape(*hyper_input.shape)
+        mixed, streams, gates = self.mlp_hyper_connection.mix(streams, (branch, gates))
+        return _inject(streams, self.mlp(mixed), gates)
 
 
 class Qwen4Model(nn.Module):
