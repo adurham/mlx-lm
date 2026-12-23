@@ -6,6 +6,7 @@ import unittest
 import mlx.core as mx
 
 from mlx_lm.sample_utils import (
+    _top_candidates,
     apply_min_p,
     apply_top_k,
     apply_top_p,
@@ -268,6 +269,38 @@ class TestSampleUtils(unittest.TestCase):
         self.assertAlmostEqual(logits[0, 1].item(), -0.7778, places=4)
         self.assertAlmostEqual(logits[0, 2].item(), 0.0, places=4)
         self.assertAlmostEqual(logits[0, 3].item(), -0.5, places=4)
+
+    def test_top_k_shortcut_has_the_distribution_of_the_chain(self):
+        for seed, vocab in enumerate((128, 5_000, 248_320)):
+            key = mx.random.key(seed)
+            logits = mx.random.normal((3, vocab), key=key) * mx.array([[0.5], [2], [6]])
+            logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+            for top_k in (1, 20, 100):
+                for top_p in (0.0, 0.01, 0.5, 0.95, 1.0):
+                    for min_p in (0.0, 0.1):
+                        x = logprobs
+                        if 0 < top_p < 1:
+                            x = apply_top_p(x, top_p)
+                        if min_p:
+                            x = apply_min_p(x, min_p)
+                        chain = apply_top_k(x, top_k)
+                        ids, kept = _top_candidates(logprobs, top_k, top_p, min_p)
+                        got = mx.full(chain.shape, -mx.inf)
+                        got = mx.put_along_axis(got, ids, kept, axis=-1)
+                        self.assertTrue(mx.array_equal(got, chain))
+
+    def test_top_k_shortcut_samples(self):
+        probs = mx.array([[0.4, 0.3, 0.2, 0.06, 0.04]])
+        sampler = make_sampler(temp=1.0, top_p=0.85, top_k=4)
+        mx.random.seed(0)
+        tokens = sampler(mx.repeat(mx.log(probs), 20_000, axis=0))
+        self.assertEqual(tokens.shape, (20_000,))
+        for token, want in enumerate((4 / 9, 3 / 9, 2 / 9, 0, 0)):
+            share = (tokens == token).astype(mx.float32).mean().item()
+            self.assertAlmostEqual(share, want, delta=0.02)
+        cold = make_sampler(temp=0.01, top_k=3)
+        self.assertEqual(cold(mx.log(probs)).tolist(), [0])
+        self.assertEqual(cold(mx.log(probs)[0]).shape, ())
 
     def test_sampler_prng_across_threads(self):
         sampler = make_sampler(temp=1.0)

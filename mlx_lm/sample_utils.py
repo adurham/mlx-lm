@@ -2,7 +2,7 @@
 
 import math
 from functools import partial
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import mlx.core as mx
 
@@ -48,6 +48,11 @@ def make_sampler(
     """
     if temp == 0:
         return greedy_sampler
+
+    if top_k > 0 and xtc_probability == 0.0 and min_tokens_to_keep == 1:
+        # The same tokens with the same probabilities as the chain below. That sorts the
+        # full vocabulary once for top-p and once for top-k.
+        return lambda logprobs: _sample_top_k(logprobs, temp, top_k, top_p, min_p)
 
     # Create sampler chain
     xtc_special_tokens = [] if xtc_special_tokens is None else xtc_special_tokens
@@ -132,6 +137,73 @@ def make_logits_processors(
 
 def greedy_sampler(logprobs: mx.array) -> mx.array:
     return mx.argmax(logprobs, axis=-1)
+
+
+def _largest(x: mx.array, k: int, block: int = 512) -> Tuple[mx.array, mx.array]:
+    """The indices and values of the ``k`` largest of [B, N], in descending order.
+
+    ``mx.argpartition`` sorts all N. Here one threadgroup finds the best of each block,
+    and only these go on.
+    """
+    batch, size = x.shape
+    ids = None
+    while size > 2 * block and k <= block // 4:
+        if size % block:
+            pad = [(0, 0), (0, -size % block)]
+            x = mx.pad(x, pad, constant_values=-float("inf"))
+        x = x.reshape(batch, -1, block)
+        top = mx.argpartition(x, kth=-k, axis=-1)[..., -k:]
+        x = mx.take_along_axis(x, top, axis=-1).reshape(batch, -1)
+        top = top + mx.arange(top.shape[1], dtype=top.dtype)[None, :, None] * block
+        top = top.reshape(batch, -1)
+        ids = top if ids is None else mx.take_along_axis(ids, top, axis=-1)
+        size = x.shape[-1]
+    top = mx.argsort(-x, axis=-1)[..., :k]
+    x = mx.take_along_axis(x, top, axis=-1)
+    return (top if ids is None else mx.take_along_axis(ids, top, axis=-1)), x
+
+
+def _top_candidates(
+    logprobs: mx.array, top_k: int, top_p: float, min_p: float
+) -> Tuple[mx.array, mx.array]:
+    """The ``top_k`` best tokens [B, top_k] and their log-probs, or -inf for those that
+    top-p and min-p remove."""
+    vocab_size = logprobs.shape[-1]
+    if not isinstance(top_k, int) or not (0 < top_k < vocab_size):
+        raise ValueError(
+            f"`top_k` has to be an integer in the (0, {vocab_size}) interval,"
+            f" but is {top_k}."
+        )
+    if not (0 <= min_p <= 1.0):
+        raise ValueError(
+            f"`min_p` has to be a float in the [0, 1] interval, but is {min_p}"
+        )
+    ids, best = _largest(logprobs, top_k)
+    kept = best
+    if 0 < top_p < 1.0:
+        # The nucleus is the first tokens in this order, so the mass above each of the
+        # best ones is all that it needs.
+        probs = mx.exp(best.astype(mx.float32))
+        mass_above = mx.cumsum(probs, axis=-1, inclusive=False)
+        total_mass = mx.exp(logprobs.astype(mx.float32)).sum(axis=-1, keepdims=True)
+        count = (mass_above < top_p * total_mass).sum(axis=-1, keepdims=True)
+        threshold = mx.take_along_axis(best, mx.maximum(count, 1) - 1, axis=-1)
+        kept = mx.where(best < threshold, -float("inf"), kept)
+    if min_p > 0.0:
+        threshold = best[..., :1] + math.log(min_p)
+        kept = mx.where(best < threshold, -float("inf"), kept)
+    return ids, kept
+
+
+@partial(mx.compile, inputs=mx.random.state, outputs=mx.random.state)
+def _sample_top_k(
+    logprobs: mx.array, temp: float, top_k: int, top_p: float, min_p: float
+) -> mx.array:
+    lead = logprobs.shape[:-1]
+    logprobs = logprobs.reshape(-1, logprobs.shape[-1])
+    ids, kept = _top_candidates(logprobs, top_k, top_p, min_p)
+    picked = mx.random.categorical(kept * (1.0 / temp))
+    return mx.take_along_axis(ids, picked[:, None], axis=-1).reshape(lead)
 
 
 @partial(mx.compile, inputs=mx.random.state, outputs=mx.random.state)
