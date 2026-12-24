@@ -7,6 +7,7 @@ Run with the dev mlx_lm on PYTHONPATH, for example:
         tests/test_qwen4_moe.py -q
 """
 
+import copy
 import json
 import os
 import sys
@@ -15,8 +16,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import mlx.core as mx
+import pytest
 from mlx.utils import tree_flatten, tree_map
 
+from mlx_lm.models import qwen4_moe, qwen4_qsa
+from mlx_lm.models.cache import KVCache, trim_prompt_cache
 from mlx_lm.models.qwen4_moe import Model, ModelArgs
 from mlx_lm.generate import _merge_caches
 
@@ -486,3 +490,189 @@ def test_mlx_lm_load_dispatch_and_roundtrip(tmp_path):
     got = loaded(TOKENS)
     mx.eval(ref, got)
     assert mx.max(mx.abs(ref - got)).item() == 0.0
+
+
+def _long_model():
+    mx.random.seed(0)
+    model = Model(ModelArgs(model_type="qwen4_moe", **TINY_CONFIG))
+    mx.eval(model.parameters())
+    model.eval()
+    # The CPU backend has no GatherMM for bfloat16
+    return _cast(model, mx.bfloat16) if mx.metal.is_available() else model
+
+
+def _fast_and_dense(run):
+    """`run()` once as is, counting the one-token steps that read only the selected rows, and once
+    with these steps reading all rows, under a mask."""
+    original = qwen4_qsa._attend_gathered
+    served = []
+
+    def counting(queries, *args, **kwargs):
+        if queries.shape[2] == 1:
+            served.append(1)
+        return original(queries, *args, **kwargs)
+
+    def masked(queries, cache, selection, scale):
+        mask = qwen4_qsa.selection_mask(selection, cache.offset)
+        keys, values = cache.keys_and_values()
+        return mx.fast.scaled_dot_product_attention(
+            queries, keys, values, scale=scale, mask=mask
+        )
+
+    try:
+        qwen4_qsa._attend_gathered = counting
+        fast = run()
+        qwen4_qsa._attend_gathered = masked
+        dense = run()
+    finally:
+        qwen4_qsa._attend_gathered = original
+    assert served, "no decode step read only the selected rows"
+    for a, b in zip(fast, dense):
+        mx.eval(a, b)
+        assert a.shape == b.shape
+        assert mx.max(mx.abs(a.astype(mx.float32) - b.astype(mx.float32))).item() < 5e-2
+
+
+def _ids(start, count):
+    return mx.array([[(start + 7 * i) % 61 + 1 for i in range(count)]], dtype=mx.int32)
+
+
+def _step(model, cache, tokens):
+    return mx.concatenate(
+        [model(tokens[:, i : i + 1], cache=cache) for i in range(tokens.shape[1])], axis=1
+    )
+
+
+def test_fast_decode_matches_dense_over_a_long_history():
+    model = _long_model()
+
+    def run():
+        cache = model.make_cache()
+        model(_ids(1, 45), cache=cache)
+        return [_step(model, cache, _ids(3, 23))]
+
+    _fast_and_dense(run)
+
+
+def test_fast_decode_matches_dense_after_a_trim():
+    model = _long_model()
+
+    def run():
+        cache = model.make_cache()
+        model(_ids(1, 45), cache=cache)
+        before = _step(model, cache, _ids(3, 14))
+        trim_prompt_cache(cache, 9)
+        return [before, _step(model, cache, _ids(11, 17))]
+
+    _fast_and_dense(run)
+
+
+def test_fast_decode_in_two_copies_of_one_cache():
+    model = _long_model()
+
+    def run():
+        first = model.make_cache()
+        model(_ids(1, 41), cache=first)
+        _step(model, first, _ids(2, 3))
+        second = copy.deepcopy(first)
+        out = []
+        for i in range(12):
+            out.append(model(_ids(5 + i, 1), cache=first))
+            out.append(model(_ids(29 + i, 1), cache=second))
+        return out
+
+    _fast_and_dense(run)
+
+
+def test_fast_decode_in_a_batch():
+    model = _long_model()
+
+    def run():
+        caches = [model.make_cache(), model.make_cache()]
+        for start, cache in zip((1, 9), caches):
+            model(_ids(start, 45), cache=cache)
+        batch = _merge_caches(caches)
+        return [
+            _step_batch(model, batch, mx.concatenate([_ids(3, 14), _ids(17, 14)], axis=0))
+        ]
+
+    _fast_and_dense(run)
+
+
+def _step_batch(model, cache, tokens):
+    return mx.concatenate(
+        [model(tokens[:, i : i + 1], cache=cache) for i in range(tokens.shape[1])], axis=1
+    )
+
+
+def test_fast_decode_across_buffer_growth(monkeypatch):
+    model = _long_model()
+    monkeypatch.setattr(qwen4_qsa, "_MIN_ROOM", 6)
+    monkeypatch.setattr(qwen4_moe.QSAKVCache, "step", 8)
+
+    def run():
+        cache = model.make_cache()
+        model(_ids(1, 30), cache=cache)
+        return [_step(model, cache, _ids(3, 37))]
+
+    _fast_and_dense(run)
+
+
+def test_fast_decode_after_a_restore_like_the_servers():
+    model = _long_model()
+
+    def restored(cache):
+        fresh = type(cache).__new__(type(cache))
+        fresh.state = tree_map(lambda a: mx.array(a) if isinstance(a, mx.array) else a, cache.state)
+        return fresh
+
+    def run():
+        cache = model.make_cache()
+        model(_ids(1, 42), cache=cache)
+        _step(model, cache, _ids(3, 5))  # 47 tokens: not a whole number of blocks
+        copied = [restored(c) if isinstance(c, qwen4_moe.QSAKVCache) else copy.deepcopy(c) for c in cache]
+        return [_step(model, copied, _ids(7, 13)), _step(model, cache, _ids(9, 13))]
+
+    _fast_and_dense(run)
+
+
+def test_a_cache_whose_index_has_another_length_is_refused():
+    model = _long_model()
+    cache = model.make_cache()
+    model(_ids(1, 45), cache=cache)
+    full = next(c for c in cache if isinstance(c, qwen4_moe.QSAKVCache))
+    full.index_offset += 1
+    with pytest.raises(ValueError, match="in its index"):
+        model(_ids(3, 1), cache=cache)
+
+
+def test_a_cache_without_an_index_is_refused():
+    model = _long_model()
+    cache = [KVCache() if isinstance(c, qwen4_moe.QSAKVCache) else c for c in model.make_cache()]
+    with pytest.raises(TypeError, match="needs a QSA cache"):
+        model(_ids(1, 5), cache=cache)
+
+
+@pytest.mark.parametrize("budgets", [(3, 14), (14, 3)])
+def test_fast_decode_when_one_of_a_batch_finishes(budgets):
+    from mlx_lm.generate import BatchGenerator
+
+    model = _long_model()
+    prompts = [_ids(1, 30)[0].tolist(), _ids(9, 47)[0].tolist()]
+
+    def run():
+        gen = BatchGenerator(model, max_tokens=14, prefill_batch_size=2, completion_batch_size=2)
+        uids = gen.insert(prompts, max_tokens=list(budgets))
+        out = {uid: [] for uid in uids}
+        logits = {uid: [] for uid in uids}
+        finished = 0
+        while finished < len(uids):
+            _, generated = gen.next()
+            for response in generated:
+                out[response.uid].append(response.token)
+                logits[response.uid].append(response.logprobs)
+                finished += response.finish_reason is not None
+        return [mx.stack(logits[uid]) for uid in uids]
+
+    _fast_and_dense(run)
+

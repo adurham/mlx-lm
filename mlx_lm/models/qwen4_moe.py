@@ -663,6 +663,14 @@ class Qwen4Attention(nn.Module):
 
     def _attend(self, parts, cache, mask, position_ids):
         """Add the new rows to one cache and let their queries read it."""
+        if not isinstance(cache, QSAKVCache):
+            name = type(cache).__name__
+            raise TypeError(f"Qwen4 attention needs a QSA cache, not {name}.")
+        if cache.index_offset != cache.offset:
+            # The index selects rows of the keys and values by their number.
+            raise ValueError(
+                f"The QSA cache has {cache.offset} rows, but {cache.index_offset} in its index."
+            )
         queries, keys, values, index_queries, index_keys = parts
         selection = self.indexer.select(index_queries, index_keys, cache, position_ids)
         if selection is None:
