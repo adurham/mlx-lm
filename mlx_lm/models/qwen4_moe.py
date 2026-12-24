@@ -85,6 +85,32 @@ def _append_indexer_positions(
     return mx.concatenate([cached, position_ids], axis=-1)
 
 
+_INDEX_ROOM = 4096  # spare rows the index buffer is given each time it is rebuilt
+
+
+def _append_index_keys(cache, used: int, keys: mx.array) -> mx.array:
+    """The first `used` rows of `cache.index_keys` followed by `keys`, kept in a buffer with room to
+    spare: a new array of the whole index for every token is a copy that grows with the history."""
+    end = used + keys.shape[1]
+    room = getattr(cache, "_index_room", None)
+    if (
+        room is None
+        # a copy of the cache must not write into the buffer of the cache it was copied from
+        or cache._index_owner != id(cache)
+        # someone else set the index since: a restore, trim, merge, filter, ...
+        or cache.index_keys is not cache._index_view
+        or room.shape[1] < end
+    ):
+        held = cache.index_keys
+        room = mx.zeros((held.shape[0], end + _INDEX_ROOM, held.shape[2]), dtype=held.dtype)
+        room[:, :used] = held[:, :used]
+    room[:, used:end] = keys
+    cache._index_room = room
+    cache._index_owner = id(cache)
+    cache._index_view = room[:, :end]
+    return cache._index_view
+
+
 class QSAKVCache(KVCache):
     """KV cache with the raw indexer keys and positions used by QSA."""
 
@@ -102,7 +128,7 @@ class QSAKVCache(KVCache):
             self.index_keys = keys
             self.index_position_ids = position_ids
         else:
-            self.index_keys = mx.concatenate([self.index_keys, keys], axis=1)
+            self.index_keys = _append_index_keys(self, self.index_keys.shape[1], keys)
             self.index_position_ids = _append_indexer_positions(
                 self.index_position_ids, position_ids
             )
@@ -313,9 +339,7 @@ class BatchQSAKVCache:
             self.index_keys = keys
             self.index_position_ids = position_ids
         else:
-            self.index_keys = mx.concatenate(
-                [self.index_keys[:, : self.index_offset], keys], axis=1
-            )
+            self.index_keys = _append_index_keys(self, self.index_offset, keys)
             self.index_position_ids = _append_indexer_positions(
                 self.index_position_ids[..., : self.index_offset], position_ids
             )
@@ -1654,19 +1678,53 @@ class Qwen4Attention(nn.Module):
             position_ids,
             None if sparse_candidate else mask,
         )
-        output = dispatch_qsa_attention(
-            queries,
-            keys,
-            values,
-            selection.selected_blocks,
-            selection.query_ends,
-            cache=cache,
-            scale=self.scale,
-            block_size=self.indexer.compress_ratio,
-            causal=standard_causal_mask,
-            mask=mask,
-            mask_factory=lambda: self.indexer.build_mask(selection),
-        )
+        whole = None
+        # only the two plain caches, whose buffer row is the token's position
+        if sparse_candidate and L == 1 and isinstance(cache, (QSAKVCache, BatchQSAKVCache)):
+            # One new token and nothing to mask: read the chosen blocks straight out of the cache's
+            # own buffers. `keys` and `values` are a view of them, and the kernel copies a view before
+            # reading it, which costs more than attending to everything. query_ends bounds the read.
+            store = getattr(cache, "kv_cache", cache)
+            # The buffers are longer than the history, so query_ends is what keeps the kernel inside
+            # it, and it counts the index: take this path only while the two agree on the length.
+            written = store._idx if hasattr(store, "_idx") else store.offset
+            indexed = getattr(cache, "index_offset", None)
+            indexed = cache.index_keys.shape[1] if indexed is None else indexed
+            if indexed <= written and select_qsa_execution_plan(
+                queries,
+                store.keys,
+                store.values,
+                selection.selected_blocks,
+                selection.query_ends,
+                block_size=self.indexer.compress_ratio,
+                causal=True,
+                allow_sparse_decode=True,
+            ) is QSAExecutionPlan.INDEXED_SPARSE_PREFILL:
+                whole = (store.keys, store.values)
+        if whole is not None:
+            output = qsa_sparse_attention(
+                queries,
+                *whole,
+                selection.selected_blocks,
+                selection.query_ends,
+                scale=self.scale,
+                block_size=self.indexer.compress_ratio,
+                allow_sparse_decode=True,
+            )
+        else:
+            output = dispatch_qsa_attention(
+                queries,
+                keys,
+                values,
+                selection.selected_blocks,
+                selection.query_ends,
+                cache=cache,
+                scale=self.scale,
+                block_size=self.indexer.compress_ratio,
+                causal=standard_causal_mask,
+                mask=mask,
+                mask_factory=lambda: self.indexer.build_mask(selection),
+            )
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self._project_output(output, gate)
 
